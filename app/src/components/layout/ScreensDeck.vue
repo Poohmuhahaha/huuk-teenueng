@@ -446,6 +446,15 @@ onMounted(() => {
   // never preventDefault and the console warns on every swipe).
   track.value?.addEventListener('wheel', onWheel, { passive: false })
   track.value?.addEventListener('touchstart', onTouchStart, { passive: true })
+  track.value?.addEventListener('touchmove', onTouchMove, { passive: false })
+  track.value?.addEventListener('touchend', onTouchEnd, { passive: true })
+  track.value?.addEventListener('touchcancel', onTouchCancel, { passive: true })
+  track.value?.addEventListener('pointerdown', onPointerDown)
+  track.value?.addEventListener('pointermove', onPointerMove)
+  track.value?.addEventListener('pointerup', onPointerUp)
+  track.value?.addEventListener('pointercancel', onPointerCancel)
+  track.value?.addEventListener('dragstart', onDragStart)
+  track.value?.addEventListener('click', onDeckClickCapture, true)
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onKeyGlobal)
 })
@@ -482,6 +491,15 @@ onBeforeUnmount(() => {
   if (warmId !== undefined) globalThis.clearTimeout(warmId)
   track.value?.removeEventListener('wheel', onWheel)
   track.value?.removeEventListener('touchstart', onTouchStart)
+  track.value?.removeEventListener('touchmove', onTouchMove)
+  track.value?.removeEventListener('touchend', onTouchEnd)
+  track.value?.removeEventListener('touchcancel', onTouchCancel)
+  track.value?.removeEventListener('pointerdown', onPointerDown)
+  track.value?.removeEventListener('pointermove', onPointerMove)
+  track.value?.removeEventListener('pointerup', onPointerUp)
+  track.value?.removeEventListener('pointercancel', onPointerCancel)
+  track.value?.removeEventListener('dragstart', onDragStart)
+  track.value?.removeEventListener('click', onDeckClickCapture, true)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKeyGlobal)
   window.removeEventListener(WARM_SCREEN_EVENT, onWarmScreen)
@@ -519,7 +537,12 @@ function isEditable(el: HTMLElement): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
 }
 
-function onSlideClick(i: number): void {
+function onSlideClick(i: number, event: MouseEvent): void {
+  if (event.defaultPrevented || performance.now() < suppressClickUntil) return
+  // A control inside the card owns its own click (link, button, field). The
+  // card only acts as a slide target when the click lands on plain content.
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('a, button, input, select, textarea, label, [role="button"], [contenteditable="true"]')) return
   if (i !== index.value && !full.value) {
     goTo(i)
   }
@@ -543,11 +566,193 @@ function onWheel(e: WheelEvent): void {
   goTo(index.value + (delta > 0 ? 1 : -1))
 }
 
-function onTouchStart(): void {
+// Explicit horizontal swipe. Some mobile browsers route a pan that starts
+// inside the vertically scrolling card to the inner scroller and never let
+// the deck borrow it, so the carousel feels dead. Track the gesture direction
+// ourselves: horizontal pans drive the deck (smoothly following the finger),
+// vertical pans stay fully native, and inner horizontal scrollers (chapter
+// tabs, tables, …) keep their own gesture.
+let touchActive = false
+let touchAxis: 'x' | 'y' | null = null
+let touchStartX = 0
+let touchStartY = 0
+let touchStartScroll = 0
+let touchLastX = 0
+let touchStartedAt = 0
+let suppressClickUntil = 0
+
+function isFormTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(
+    'input, textarea, select, [contenteditable="true"], [role="slider"]',
+  ))
+}
+
+/** True when the touch starts inside a horizontal scroller that can actually
+ * move in this direction — that control should own the gesture instead. */
+function hasHorizontalScroller(target: EventTarget | null): boolean {
+  let el = target instanceof Element ? (target as HTMLElement) : null
+  while (el && el !== track.value) {
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const overflowX = window.getComputedStyle(el).overflowX
+      if (overflowX === 'auto' || overflowX === 'scroll' || overflowX === 'overlay') return true
+    }
+    el = el.parentElement
+  }
+  return false
+}
+
+function onTouchStart(e: TouchEvent): void {
+  touchActive = false
+  if (full.value || e.touches.length !== 1) return
+  if (isFormTarget(e.target) || hasHorizontalScroller(e.target)) return
   if (animating) {
     settleVisual()
     restoreSnap()
   }
+  const t = e.touches[0]
+  touchActive = true
+  touchAxis = null
+  touchStartX = touchLastX = t.clientX
+  touchStartY = t.clientY
+  touchStartScroll = track.value?.scrollLeft ?? 0
+  touchStartedAt = performance.now()
+}
+
+function onTouchMove(e: TouchEvent): void {
+  if (!touchActive || full.value || e.touches.length !== 1) return
+  const t = e.touches[0]
+  const dx = t.clientX - touchStartX
+  const dy = t.clientY - touchStartY
+  touchLastX = t.clientX
+  if (!touchAxis) {
+    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return
+    touchAxis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y'
+    if (touchAxis === 'x' && track.value) track.value.style.scrollSnapType = 'none'
+  }
+  if (touchAxis !== 'x') return
+  if (e.cancelable) e.preventDefault()
+  const el = track.value
+  if (!el) return
+  const max = Math.max(0, el.scrollWidth - el.clientWidth)
+  el.scrollLeft = Math.min(max, Math.max(0, touchStartScroll - dx))
+}
+
+function onTouchEnd(): void {
+  if (!touchActive) return
+  const el = track.value
+  const wasHorizontal = touchAxis === 'x'
+  const dx = touchLastX - touchStartX
+  const elapsed = Math.max(1, performance.now() - touchStartedAt)
+  touchActive = false
+  touchAxis = null
+  if (!wasHorizontal || !el) return
+  // A swipe must never also count as a tap on the card it started on.
+  suppressClickUntil = performance.now() + 450
+  const threshold = Math.min(72, el.clientWidth * 0.16)
+  const flick = Math.abs(dx) > 28 && Math.abs(dx) / elapsed > 0.3
+  if (Math.abs(dx) > threshold || flick) {
+    void goTo(index.value + (dx < 0 ? 1 : -1))
+  } else {
+    scrollToIndex(index.value)
+  }
+  restoreSnap()
+}
+
+function onTouchCancel(): void {
+  if (!touchActive) return
+  touchActive = false
+  touchAxis = null
+  restoreSnap()
+}
+
+// Mouse drag on desktop. The deck is advertised as draggable, but native
+// scrolling has no mouse gesture, so drive it from pointer events. Clicks stay
+// intact: a drag only starts past a small threshold and suppresses the click.
+let pointerDragId: number | null = null
+let pointerStartX = 0
+let pointerStartY = 0
+let pointerStartScroll = 0
+let pointerLastX = 0
+let pointerDragging = false
+let pointerStartedAt = 0
+
+function onPointerDown(e: PointerEvent): void {
+  if (full.value || e.pointerType !== 'mouse' || e.button !== 0) return
+  if (isFormTarget(e.target) || hasHorizontalScroller(e.target)) return
+  pointerDragId = e.pointerId
+  pointerStartX = pointerLastX = e.clientX
+  pointerStartY = e.clientY
+  pointerStartScroll = track.value?.scrollLeft ?? 0
+  pointerStartedAt = performance.now()
+  pointerDragging = false
+}
+
+function onPointerMove(e: PointerEvent): void {
+  if (pointerDragId === null || e.pointerId !== pointerDragId) return
+  const dx = e.clientX - pointerStartX
+  const dy = e.clientY - pointerStartY
+  pointerLastX = e.clientX
+  if (!pointerDragging) {
+    if (Math.abs(dx) < 8 || Math.abs(dx) <= Math.abs(dy)) return
+    pointerDragging = true
+    track.value?.classList.add('dragging')
+    track.value?.setPointerCapture(e.pointerId)
+    document.getSelection()?.removeAllRanges()
+    if (track.value) track.value.style.scrollSnapType = 'none'
+  }
+  e.preventDefault()
+  const el = track.value
+  if (!el) return
+  const max = Math.max(0, el.scrollWidth - el.clientWidth)
+  el.scrollLeft = Math.min(max, Math.max(0, pointerStartScroll - dx))
+}
+
+function onPointerUp(e: PointerEvent): void {
+  if (pointerDragId === null || e.pointerId !== pointerDragId) return
+  const el = track.value
+  const dx = pointerLastX - pointerStartX
+  const elapsed = Math.max(1, performance.now() - pointerStartedAt)
+  const dragged = pointerDragging
+  pointerDragId = null
+  pointerDragging = false
+  track.value?.classList.remove('dragging')
+  if (el?.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId)
+  if (!dragged || !el) return
+  // A drag must never also count as a click on the card it started on.
+  suppressClickUntil = performance.now() + 450
+  const threshold = Math.min(72, el.clientWidth * 0.16)
+  const flick = Math.abs(dx) > 28 && Math.abs(dx) / elapsed > 0.3
+  if (Math.abs(dx) > threshold || flick) {
+    void goTo(index.value + (dx < 0 ? 1 : -1))
+  } else {
+    scrollToIndex(index.value)
+  }
+  restoreSnap()
+}
+
+function onDeckClickCapture(e: MouseEvent): void {
+  // Swallow the click the browser synthesizes right after a pan/drag so it
+  // cannot activate a link or button the gesture happened to start on.
+  if (performance.now() < suppressClickUntil) {
+    e.preventDefault()
+    e.stopPropagation()
+  }
+}
+
+function onDragStart(e: DragEvent): void {
+  // A mouse drag across a card must pan the deck, not start the browser's
+  // native link/image drag-and-drop.
+  if (pointerDragId !== null) e.preventDefault()
+}
+
+function onPointerCancel(e: PointerEvent): void {
+  if (pointerDragId === null || e.pointerId !== pointerDragId) return
+  pointerDragId = null
+  pointerDragging = false
+  track.value?.classList.remove('dragging')
+  if (track.value?.hasPointerCapture(e.pointerId)) track.value.releasePointerCapture(e.pointerId)
+  scrollToIndex(index.value)
+  restoreSnap()
 }
 
 function onKey(e: KeyboardEvent): void {
@@ -571,7 +776,7 @@ function onKey(e: KeyboardEvent): void {
         <div class="slide spacer" aria-hidden="true" />
         <section v-for="(s, i) in visible" :key="s.path" class="slide"
           :class="{ active: i === index }" :aria-label="`${i + 1} of ${visible.length}`"
-          @click="onSlideClick(i)">
+          @click="onSlideClick(i, $event)">
           <div class="slide-card">
             <div class="card-scroll" :class="{ 'card-scroll-brand': s.path === '/branding' }">
               <component v-if="shouldRender(i)" :is="s.component" v-bind="pageProps(s)" />

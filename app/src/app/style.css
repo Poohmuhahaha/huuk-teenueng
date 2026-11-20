@@ -1296,6 +1296,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 16.8px; }
 .deck::-webkit-scrollbar { display: none; }
 .deck.fading .slide:not(.active) { opacity: 0; }
 .deck:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* Mouse-drag affordance (see ScreensDeck.vue); touch swipes stay native. */
+.deck .slide-card { cursor: grab; }
+.deck.dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+.deck.dragging .slide-card { cursor: grabbing; }
 .slide {
   flex: 0 0 402px; scroll-snap-align: start; scroll-snap-stop: always;
   min-width: 0; padding: 0; display: flex; flex-direction: column;

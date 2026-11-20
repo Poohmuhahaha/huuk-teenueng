@@ -47,16 +47,24 @@ describe('ScreensDeck keyboard handling', () => {
     expect(activeIndex(w)).toBe(1)
   })
 
-  it('scrolls natively without starting a pointer drag (touch or mouse)', async () => {
+  it('leaves touch panning native but drags the deck with a mouse', async () => {
     const w = mount(ScreensDeck)
     const deck = w.find('.deck')
-    for (const pointerType of ['touch', 'mouse']) {
-      await deck.trigger('pointerdown', { pointerType, button: 0, clientX: 100 })
-      expect(deck.classes()).not.toContain('dragging')
-      await deck.trigger('pointermove', { pointerType, clientX: 40 })
-      await deck.trigger('pointerup', { pointerType, clientX: 40 })
-    }
+
+    // Touch: native panning owns the gesture; the pointer fallback ignores it.
+    await deck.trigger('pointerdown', { pointerType: 'touch', button: 0, clientX: 100, clientY: 10, pointerId: 1 })
+    await deck.trigger('pointermove', { pointerType: 'touch', clientX: 40, clientY: 10, pointerId: 1 })
+    expect(deck.classes()).not.toContain('dragging')
+    await deck.trigger('pointerup', { pointerType: 'touch', clientX: 40, clientY: 10, pointerId: 1 })
     expect(replace).not.toHaveBeenCalled()
+
+    // Mouse: there is no native drag-to-scroll, so pointer events pan the deck.
+    await deck.trigger('pointerdown', { pointerType: 'mouse', button: 0, clientX: 100, clientY: 10, pointerId: 2 })
+    await deck.trigger('pointermove', { pointerType: 'mouse', clientX: 40, clientY: 10, pointerId: 2 })
+    expect(deck.classes()).toContain('dragging')
+    await deck.trigger('pointerup', { pointerType: 'mouse', clientX: 40, clientY: 10, pointerId: 2 })
+    expect(deck.classes()).not.toContain('dragging')
+    expect(replace).toHaveBeenCalledWith(expect.objectContaining({ path: '/b' }))
   })
 
   it('flips one card per horizontal touchpad gesture, ignores vertical scroll', async () => {
@@ -65,6 +73,15 @@ describe('ScreensDeck keyboard handling', () => {
     await deck.trigger('wheel', { deltaX: 1, deltaY: 40 })
     expect(replace).not.toHaveBeenCalled()
     await deck.trigger('wheel', { deltaX: 40, deltaY: 2 })
+    expect(replace).toHaveBeenCalledWith(expect.objectContaining({ path: '/b' }))
+  })
+
+  it('flips one card on a horizontal touch swipe', async () => {
+    const w = mount(ScreensDeck)
+    const deck = w.find('.deck')
+    await deck.trigger('touchstart', { touches: [{ clientX: 220, clientY: 100 }] })
+    await deck.trigger('touchmove', { touches: [{ clientX: 80, clientY: 104 }] })
+    await deck.trigger('touchend', { touches: [] })
     expect(replace).toHaveBeenCalledWith(expect.objectContaining({ path: '/b' }))
   })
 
