@@ -6,7 +6,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { animate } from 'motion-v'
 import { screens } from '@/core/screens'
 import type { Screen } from '@/core/screens'
-import { deckFull, deckPeek } from '@/core/deck'
+import { WARM_SCREEN_EVENT, deckFull, deckPeek } from '@/core/deck'
 import { currentRole } from '@/core/auth'
 import { getRememberedTab } from '@/core/subnav'
 import NotFoundPage from '@/pages/NotFoundPage.vue'
@@ -43,6 +43,7 @@ function pageProps(_s: Screen): Record<string, unknown> {
   return {}
 }
 const track = ref<HTMLElement | null>(null)
+const rail = ref<HTMLElement | null>(null)
 // Start on the route's card (not card 0) so the first paint never flashes
 // the wrong hub before the mount scroll runs.
 const index = ref(notFound.value ? 0 : visibleIndexOf(route.path))
@@ -55,6 +56,9 @@ const full = ref(false)
 // and neighbouring slides cheap.
 const visited = ref<Set<number>>(new Set())
 let warmId: number | ReturnType<typeof setTimeout> | undefined
+let warmNeighborsTimer: number | undefined
+let warmAllTimer: number | undefined
+let warmAllIdle: number | undefined
 
 function markVisited(i: number): void {
   if (i < 0 || visited.value.has(i)) return
@@ -64,12 +68,32 @@ function markVisited(i: number): void {
 }
 
 function shouldRender(i: number): boolean {
-  return visited.value.has(i) || Math.abs(i - index.value) <= 1
+  // The active screen is always rendered; other screens mount only once the
+  // user has reached them. Pre-mounting a neighbour here made the *incoming*
+  // transition pay for a heavy neighbour (Content Studio was the worst
+  // offender); neighbours are warmed after the slide settles.
+  return i === index.value || visited.value.has(i)
+}
+
+/** Warm the left/right neighbours after the current slide has settled, so the
+ * next navigation is cheap without mounting a heavy screen mid-animation. */
+function scheduleWarmNeighbors(center: number): void {
+  window.clearTimeout(warmNeighborsTimer)
+  const warm = (): void => {
+    markVisited(center - 1)
+    markVisited(center + 1)
+  }
+  const idle = (window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+  }).requestIdleCallback
+  warmNeighborsTimer = window.setTimeout(() => {
+    if (idle) idle(warm, { timeout: 900 })
+    else warm()
+  }, 650)
 }
 
 // Publish the full-page state so pages can reflow (e.g. calendar 2 columns).
 watch(full, (value) => { deckFull.value = value }, { immediate: true })
-let syncing = false
 let settle = 0
 
 function prefersReduced(): boolean {
@@ -211,25 +235,51 @@ function nearestIndex(): number {
   return best
 }
 
-let syncTimer = 0
-let syncToken = 0
+// Programmatic navigation is a compositor-friendly FLIP: the scroll container
+// jumps to the target instantly, while the rail holds the previous visual
+// position and slides back to zero. Native smooth scroll and per-frame
+// scrollLeft writes are visibly choppier on Firefox; a transform animation
+// keeps the slide off the main thread, so mounting a heavy screen cannot
+// stall it.
+let slideAnim: Animation | null = null
+let snapRestore = 0
+let animating = false
 
-/** Marks a programmatic scroll as in-flight so `commit()` ignores it and
- * temporarily disengages native scroll-snap to prevent collision/stutter. */
-function beginSync(ms: number): void {
-  syncing = true
+function railOffset(): number {
+  const el = rail.value
+  if (!el) return 0
+  const t = window.getComputedStyle(el).transform
+  if (!t || t === 'none') return 0
+  return new DOMMatrixReadOnly(t).m41
+}
+
+function restoreSnap(): void {
+  window.clearTimeout(snapRestore)
+  snapRestore = window.setTimeout(() => {
+    if (track.value) track.value.style.scrollSnapType = ''
+  }, 60)
+}
+
+/** Cancel any tween and park the scroll container where the deck currently
+ * looks, so a new slide starts from the visible position without a jump. */
+function settleVisual(): number {
   const el = track.value
-  if (el) el.style.scrollSnapType = 'none'
-  const token = ++syncToken
-  const done = (): void => {
-    if (token === syncToken) {
-      syncing = false
-      if (el) el.style.scrollSnapType = ''
-    }
+  // A positive rail offset moves content right, so it reveals an earlier
+  // content coordinate than scrollLeft.
+  const visual = el ? el.scrollLeft - railOffset() : 0
+  if (slideAnim) {
+    slideAnim.onfinish = null
+    slideAnim.cancel()
+    slideAnim = null
   }
-  window.clearTimeout(syncTimer)
-  syncTimer = window.setTimeout(done, ms)
-  if (el && 'onscrollend' in window) el.addEventListener('scrollend', done, { once: true })
+  if (rail.value) rail.value.style.transform = ''
+  if (el) {
+    // Flush the old transform out of the scrollable overflow before parking.
+    if (rail.value) void rail.value.offsetWidth
+    el.scrollLeft = visual
+  }
+  animating = false
+  return visual
 }
 
 function scrollToIndex(i: number, smooth = true): void {
@@ -237,16 +287,41 @@ function scrollToIndex(i: number, smooth = true): void {
   const target = slides()[i]
   if (!el || !target) return
   const left = Math.max(0, target.offsetLeft - padOf(el))
-  const instant = !smooth || prefersReduced()
-  if (instant) {
+  const visual = settleVisual()
+  window.clearTimeout(snapRestore)
+  const distance = Math.abs(left - visual)
+  if (!smooth || prefersReduced() || distance < 1) {
     el.scrollLeft = left
+    el.style.scrollSnapType = ''
     return
   }
-  const distance = Math.abs(left - el.scrollLeft)
-  if (typeof el.scrollTo === 'function') el.scrollTo({ left, behavior: 'smooth' })
-  else el.scrollLeft = left
-  // Cover the smooth animation without fighting native snap or overshooting.
-  beginSync(Math.round(Math.min(750, Math.max(260, 200 + distance * 0.3))))
+  // Park the scroll at the target, then hold the old view with a positive
+  // rail offset and ease it to zero. The offset only ever grows the scrollable
+  // overflow, which avoids Firefox clamping scrollLeft mid-slide.
+  el.style.scrollSnapType = 'none'
+  el.scrollLeft = left
+  animating = true
+  // One card ≈ 400ms; longer jumps get a little more time.
+  const duration = Math.min(560, 320 + distance * 0.06)
+  const anim = rail.value?.animate(
+    [
+      { transform: `translate3d(${left - visual}px, 0, 0)` },
+      { transform: 'translate3d(0, 0, 0)' },
+    ],
+    { duration, easing: 'cubic-bezier(0.45, 0, 0.55, 1)' },
+  )
+  if (!anim) {
+    animating = false
+    el.style.scrollSnapType = ''
+    return
+  }
+  slideAnim = anim
+  anim.onfinish = () => {
+    if (slideAnim !== anim) return
+    slideAnim = null
+    animating = false
+    restoreSnap()
+  }
 }
 
 function queryForScreen(s: Screen): Record<string, string> {
@@ -267,6 +342,7 @@ async function goTo(i: number): Promise<void> {
   markVisited(clamped)
   await nextTick()
   scrollToIndex(clamped)
+  scheduleWarmNeighbors(clamped)
   const s = visible.value[clamped]
   if (s && !s.match.some((m) => matches(m, route.path))) {
     router.replace({ path: s.to, query: queryForScreen(s) })
@@ -274,7 +350,7 @@ async function goTo(i: number): Promise<void> {
 }
 
 function commit(): void {
-  if (syncing || full.value) return
+  if (animating || full.value) return
   const i = nearestIndex()
   index.value = i
   // Glue the peek to the settled card so the hub label never flashes back
@@ -322,19 +398,41 @@ function onScroll(): void {
   settle = window.setTimeout(commit, 150)
 }
 
+function onWarmScreen(event: Event): void {
+  const path = (event as CustomEvent<string>).detail
+  const i = visibleIndexOf(path)
+  if (i >= 0) markVisited(i)
+}
+
 onMounted(() => {
   markVisited(index.value)
-  // Warm the dashboard once the initial screen is idle: it is the most
-  // expensive screen (KPI sparklines + charts), and pre-mounting it removes
-  // the first-slide spike without delaying the current card.
-  const warm = (): void => {
-    const i = visible.value.findIndex((s) => s.path === '/dashboard')
-    if (i >= 0) markVisited(i)
-  }
+  window.addEventListener(WARM_SCREEN_EVENT, onWarmScreen)
+  // Warm every screen one at a time during idle, not during a slide. The
+  // heavy Studio/Dashboard trees then exist before the user navigates, so the
+  // first click does not pay their mount cost inside the animation.
   const idle = (window as Window & {
     requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
   }).requestIdleCallback
-  warmId = idle ? idle(warm, { timeout: 2500 }) : globalThis.setTimeout(warm, 1200)
+  // Most-likely destinations first; Branding is already the current card.
+  const order = [2, 1, 3, 4, 0].filter((i) => i < visible.value.length)
+  let step = 0
+  const warmStep = (): void => {
+    const target = order[step]
+    if (target === undefined) return
+    step += 1
+    markVisited(target)
+    if (step < order.length) {
+      if (idle) warmAllIdle = idle(warmStep, { timeout: 300 })
+      else warmAllTimer = window.setTimeout(warmStep, 80)
+    }
+  }
+  warmAllTimer = window.setTimeout(() => {
+    if (idle) warmAllIdle = idle(warmStep, { timeout: 450 })
+    else warmStep()
+  }, 150)
+  // Keep a timer id for the original cancellation path; the idle chain uses
+  // warmAllIdle/warmAllTimer instead.
+  warmId = warmAllTimer
   if (!notFound.value) {
     index.value = visibleIndexOf(route.path)
     // Snap the track synchronously — before the first paint — so a deep
@@ -347,6 +445,7 @@ onMounted(() => {
   // template keeps no @wheel binding (a .passive template listener could
   // never preventDefault and the console warns on every swipe).
   track.value?.addEventListener('wheel', onWheel, { passive: false })
+  track.value?.addEventListener('touchstart', onTouchStart, { passive: true })
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onKeyGlobal)
 })
@@ -377,15 +476,23 @@ function onResize(): void {
 
 onBeforeUnmount(() => {
   if (resizeRaf) cancelAnimationFrame(resizeRaf)
-  if (warmId !== undefined) {
-    const cancelIdle = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
-    if (typeof warmId === 'number' && cancelIdle) cancelIdle(warmId)
-    else globalThis.clearTimeout(warmId)
-  }
+  globalThis.clearTimeout(warmAllTimer)
+  const cancelIdle = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+  if (warmAllIdle !== undefined && cancelIdle) cancelIdle(warmAllIdle)
+  if (warmId !== undefined) globalThis.clearTimeout(warmId)
   track.value?.removeEventListener('wheel', onWheel)
+  track.value?.removeEventListener('touchstart', onTouchStart)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKeyGlobal)
+  window.removeEventListener(WARM_SCREEN_EVENT, onWarmScreen)
+  if (slideAnim) {
+    slideAnim.cancel()
+    slideAnim = null
+  }
+  animating = false
   window.clearTimeout(settle)
+  window.clearTimeout(snapRestore)
+  window.clearTimeout(warmNeighborsTimer)
 })
 
 // Route changes can arrive from the outside (deep link resolution, back/
@@ -396,12 +503,13 @@ watch(() => route.path, async (p) => {
   const i = visibleIndexOf(p)
   if (i >= 0 && i !== index.value) {
     index.value = i
-    // External navigation (deep link, back/forward): drop any drag peek so
-    // the label reads the route; the scroll animation's own scroll events
-    // re-peek live if it travels across cards.
+    // External navigation drops any drag peek; the jump's scroll event peeks
+    // the destination as the slide starts.
     deckPeek.value = null
     await nextTick()
+    markVisited(i)
     scrollToIndex(i, routeApplied)
+    scheduleWarmNeighbors(i)
   }
   routeApplied = true
 })
@@ -435,6 +543,13 @@ function onWheel(e: WheelEvent): void {
   goTo(index.value + (delta > 0 ? 1 : -1))
 }
 
+function onTouchStart(): void {
+  if (animating) {
+    settleVisual()
+    restoreSnap()
+  }
+}
+
 function onKey(e: KeyboardEvent): void {
   if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
   // Never steal arrow keys from form fields or nested controls — only react
@@ -452,18 +567,20 @@ function onKey(e: KeyboardEvent): void {
   <div v-else class="deck-container">
     <div ref="track" class="deck" :class="{ full }" role="region" aria-roledescription="carousel" aria-label="Screens" tabindex="0"
       @scroll.passive="onScroll" @keydown="onKey">
-      <div class="slide spacer" aria-hidden="true" />
+      <div ref="rail" class="deck-rail">
+        <div class="slide spacer" aria-hidden="true" />
         <section v-for="(s, i) in visible" :key="s.path" class="slide"
-        :class="{ active: i === index }" :aria-label="`${i + 1} of ${visible.length}`"
-        @click="onSlideClick(i)">
-        <div class="slide-card">
-          <div class="card-scroll" :class="{ 'card-scroll-brand': s.path === '/branding' }">
-            <component v-if="shouldRender(i)" :is="s.component" v-bind="pageProps(s)" />
+          :class="{ active: i === index }" :aria-label="`${i + 1} of ${visible.length}`"
+          @click="onSlideClick(i)">
+          <div class="slide-card">
+            <div class="card-scroll" :class="{ 'card-scroll-brand': s.path === '/branding' }">
+              <component v-if="shouldRender(i)" :is="s.component" v-bind="pageProps(s)" />
+            </div>
           </div>
-        </div>
-        <div class="slide-dock" />
-      </section>
-      <div class="slide spacer" aria-hidden="true" />
+          <div class="slide-dock" />
+        </section>
+        <div class="slide spacer" aria-hidden="true" />
+      </div>
     </div>
   </div>
 </template>

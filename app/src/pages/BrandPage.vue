@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   useBrand, useBrandFonts, useDeleteFont, useSaveBrand, useUploadFont, useUploadBrandImage,
@@ -179,6 +179,25 @@ const STEPS = [
 ] as const
 const step = ref(0)
 const finished = ref(false)
+const bookTabs = ref<HTMLElement | null>(null)
+
+/** Keep the active chapter chip visible on phones, where the tab row is a
+ * horizontal scroller narrower than the seven chapters. */
+function revealActiveChapter(): void {
+  const nav = bookTabs.value
+  if (!nav) return
+  const active = nav.querySelector<HTMLElement>('.brand-book-tab.active')
+  if (!active) return
+  const navRect = nav.getBoundingClientRect()
+  const tabRect = active.getBoundingClientRect()
+  const target = nav.scrollLeft + tabRect.left - navRect.left - (nav.clientWidth - tabRect.width) / 2
+  nav.scrollTo({ left: Math.max(0, target), behavior: 'smooth' })
+}
+
+watch([step, finished], ([, done]) => {
+  if (done) return
+  void nextTick(revealActiveChapter)
+})
 
 function restartStep(): void {
   finished.value = false
@@ -1092,7 +1111,7 @@ async function removeDont(index: number): Promise<void> {
       <DockBar label="Brand steps">
         <div class="brand-dock-row">
           <!-- Chapter Navigation Tabs/Buttons -->
-          <nav class="brand-book-tabs" role="tablist" aria-label="Brand chapters">
+          <nav ref="bookTabs" class="brand-book-tabs" role="tablist" aria-label="Brand chapters">
             <button
               v-for="(s, i) in STEPS"
               :key="s.key"

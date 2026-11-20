@@ -18,7 +18,7 @@ import MainNavPicker from './MainNavPicker.vue'
 import Subnavbar from './Subnavbar.vue'
 import MonthToggle from '@/components/ui/MonthToggle.vue'
 import { activeMonth, activeYear } from '@/core/navdate'
-import { deckPeek } from '@/core/deck'
+import { deckPeek, warmScreen } from '@/core/deck'
 import { getRememberedTab } from '@/core/subnav'
 import { useRealtimeUpdates } from '@/core/realtime'
 
@@ -238,7 +238,8 @@ watch(
         <div class="nav-toggle-group">
           <RouterLink v-for="l in navLinks" :key="l.to" :to="targetFor(l)" class="navlink"
             :class="{ active: isActive(l) }"
-            :aria-current="isActive(l) ? 'page' : undefined">
+            :aria-current="isActive(l) ? 'page' : undefined"
+            @pointerenter="warmScreen(l.to)" @pointerdown="warmScreen(l.to)" @focus="warmScreen(l.to)">
             {{ l.label }}
           </RouterLink>
         </div>

@@ -6,7 +6,7 @@
 // dropdown menu instead. Reuses the global .tabselect skin (no <style>).
 import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { deckPeek } from '@/core/deck'
+import { deckPeek, warmScreen } from '@/core/deck'
 import { getRememberedTab } from '@/core/subnav'
 
 interface NavLink {
@@ -96,6 +96,7 @@ onBeforeUnmount(() => {
     <div v-if="menuOpen" class="tabselect-menu" role="listbox" aria-label="Main menu">
       <button v-for="l in links" :key="l.to" type="button" role="option" class="tabselect-item w-auto"
         :aria-selected="isActive(l.to)" :class="{ active: isActive(l.to) }"
+        @pointerenter="warmScreen(l.to)" @pointerdown="warmScreen(l.to)" @focus="warmScreen(l.to)"
         @click.stop="go(l.to)">
         <span>{{ l.label }}</span>
         <span v-if="isActive(l.to)" class="tabselect-check" aria-hidden="true">✓</span>
