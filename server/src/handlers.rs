@@ -19,8 +19,8 @@ use url::Url;
 use crate::error::{ApiError, AppJson, AppQuery};
 use crate::model::*;
 use crate::store::{
-    hash_password, random_hex, session_key, stamp, uid, verify_password, Account, Store,
-    DEFAULT_WORKSPACE_ID, MAX_ACCOUNTS, PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS,
+    hash_password, normalize_username, random_hex, session_key, stamp, uid, verify_password,
+    Account, Store, DEFAULT_WORKSPACE_ID, MAX_ACCOUNTS, PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS,
 };
 use crate::AppState;
 
@@ -66,6 +66,8 @@ pub struct RoleBody {
 #[derive(Deserialize)]
 pub struct RegisterBody {
     pub name: String,
+    #[serde(default)]
+    pub username: String,
     pub email: String,
     pub password: String,
 }
@@ -109,8 +111,14 @@ pub struct ImportBody {
 /// token. API clients may keep using `Authorization: Bearer` instead.
 pub const SESSION_COOKIE: &str = "cp_session";
 
+/// Browser-bound single-use state for social sign-in (login CSRF protection).
+pub const OAUTH_STATE_COOKIE: &str = "cp_oauth_state";
+
 /// Session cookie lifetime (mirrors the store's session TTL).
 const SESSION_MAX_AGE_SECS: i64 = crate::store::SESSION_TTL_DAYS * 24 * 60 * 60;
+
+/// Social-login state cookie lifetime; matches `oauth::STATE_TTL_MIN`.
+const OAUTH_STATE_MAX_AGE_SECS: i64 = 10 * 60;
 
 /// Extracts the token from an `Authorization: Bearer <token>` header.
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -123,13 +131,17 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 
 /// Extracts the session token from the `cp_session` cookie.
 fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(header::COOKIE)?
         .to_str()
         .ok()?
         .split(';')
-        .filter_map(|part| part.trim().strip_prefix(SESSION_COOKIE))
-        .find_map(|rest| rest.strip_prefix('='))
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
 }
 
 /// Cookie-first token resolution: browsers authenticate with the HttpOnly
@@ -159,6 +171,30 @@ fn cookie_secure() -> bool {
             .as_deref(),
         Ok("0") | Ok("false") | Ok("no")
     )
+}
+
+fn oauth_state_cookie(state: &str) -> String {
+    use axum_extra::extract::cookie::{Cookie, SameSite};
+    Cookie::build((OAUTH_STATE_COOKIE, state.to_string()))
+        .path("/api/auth/oauth")
+        .http_only(true)
+        .secure(cookie_secure())
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(OAUTH_STATE_MAX_AGE_SECS))
+        .build()
+        .to_string()
+}
+
+fn clear_oauth_state_cookie() -> String {
+    use axum_extra::extract::cookie::{Cookie, SameSite};
+    Cookie::build((OAUTH_STATE_COOKIE, String::new()))
+        .path("/api/auth/oauth")
+        .http_only(true)
+        .secure(cookie_secure())
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(0))
+        .build()
+        .to_string()
 }
 
 /// JSON response that also sets (or clears) the session cookie.
@@ -191,28 +227,32 @@ fn account_name(store: &Store, email: &str) -> Option<String> {
     store.accounts.get(email).map(|a| a.name.clone())
 }
 
-/// The wire-facing user for a name: its directory entry, or a Viewer fallback
-/// for accounts whose directory user was removed.
-fn user_view(store: &Store, name: &str) -> User {
-    store
-        .setup
-        .users
-        .iter()
-        .find(|u| u.name == name)
+/// The wire-facing user for an account: its linked directory entry (matched by
+/// unique username), or a Viewer fallback when the entry was removed.
+fn user_view(store: &Store, email: &str) -> Option<User> {
+    let account = store.accounts.get(email)?;
+    let mut user = store
+        .directory_entry_for_account(email)
         .cloned()
         .unwrap_or(User {
-            name: name.to_string(),
+            name: account.name.clone(),
             role: "Viewer".into(),
-        })
+            username: None,
+        });
+    // The wire user always describes the account, even if a legacy directory
+    // row still carries an older display label.
+    user.name = account.name.clone();
+    user.username = Some(account.username.clone());
+    Some(user)
 }
 
 /// Wire-facing user JSON with the account's SaaS plan attached. Auth responses
 /// use this so the UI can show the current package.
 fn user_json(store: &Store, email: &str) -> Option<serde_json::Value> {
-    let name = account_name(store, email)?;
-    let mut value = serde_json::to_value(user_view(store, &name)).ok()?;
+    let mut value = serde_json::to_value(user_view(store, email)?).ok()?;
     if let (Some(obj), Some(account)) = (value.as_object_mut(), store.accounts.get(email)) {
         obj.insert("plan".to_string(), serde_json::json!(account.plan));
+        obj.insert("email".to_string(), serde_json::json!(account.email));
     }
     Some(value)
 }
@@ -302,16 +342,13 @@ pub(crate) fn require_perm(
         return Ok(None);
     }
     let email = require_session(store, headers)?;
-    let allowed = account_name(store, &email)
-        .and_then(|name| {
-            store
-                .setup
-                .users
-                .iter()
-                .find(|u| u.name == name)
-                .and_then(|u| store.setup.roles.iter().find(|r| r.name == u.role))
-                .map(|r| r.permissions.iter().any(|p| p == perm))
-        })
+    let role = store.role_for_account(&email);
+    let allowed = store
+        .setup
+        .roles
+        .iter()
+        .find(|r| r.name == role)
+        .map(|r| r.permissions.iter().any(|p| p == perm))
         .unwrap_or(false);
     if allowed {
         Ok(Some(email))
@@ -695,11 +732,13 @@ pub async fn add_user(
         return Err(ApiError::bad_request("name is required"));
     }
     validate_len("name", &name, MAX_TEXT)?;
+    // Account-linked entries carry a username and may share a display name.
+    // Manual directory rows stay unique by name so the list has stable keys.
     if store
         .setup
         .users
         .iter()
-        .any(|u| u.name.eq_ignore_ascii_case(&name))
+        .any(|u| u.username.is_none() && u.name.eq_ignore_ascii_case(&name))
     {
         return Err(ApiError::bad_request("user already exists"));
     }
@@ -711,7 +750,11 @@ pub async fn add_user(
     if !store.setup.roles.iter().any(|r| r.name == role) {
         return Err(ApiError::bad_request(&format!("unknown role '{role}'")));
     }
-    store.setup.users.push(User { name, role });
+    store.setup.users.push(User {
+        name,
+        role,
+        username: None,
+    });
     Ok(Json(store.setup.clone()))
 }
 
@@ -722,34 +765,57 @@ pub async fn remove_user(
 ) -> Result<Json<SetupConfig>, ApiError> {
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "users.manage")?;
-    let name = name.trim().to_string();
-    if !store.setup.users.iter().any(|u| u.name == name) {
-        return Err(ApiError::not_found("user not found"));
-    }
+    let key = name.trim().trim_start_matches('@').to_string();
+    // Account-linked rows are addressed by their unique username; manual rows
+    // fall back to a unique display name. This keeps duplicate display names
+    // from ever deleting the wrong role.
+    let target = store.setup.users.iter().position(|user| {
+        user.username
+            .as_deref()
+            .is_some_and(|handle| handle.eq_ignore_ascii_case(&key))
+    });
+    let target = match target {
+        Some(index) => index,
+        None => {
+            let same_name: Vec<usize> = store
+                .setup
+                .users
+                .iter()
+                .enumerate()
+                .filter(|(_, user)| user.name == key)
+                .map(|(index, _)| index)
+                .collect();
+            match same_name.as_slice() {
+                [index] => *index,
+                [] => return Err(ApiError::not_found("user not found")),
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "multiple users share that name; remove by username",
+                    ))
+                }
+            }
+        }
+    };
     if store.setup.users.len() <= 1 {
         return Err(ApiError::bad_request("cannot remove the last user"));
     }
     if store.setup.auth_required {
-        let target_admin = store
-            .setup
-            .users
-            .iter()
-            .find(|u| u.name == name)
-            .map(|u| role_has(&store.setup, &u.role, "users.manage"))
-            .unwrap_or(false);
-        let admins = store
-            .setup
-            .users
-            .iter()
-            .filter(|u| role_has(&store.setup, &u.role, "users.manage"))
-            .count();
-        if target_admin && admins <= 1 {
-            return Err(ApiError::bad_request(
-                "cannot remove the last administrator",
-            ));
+        let target_role = store.setup.users[target].role.clone();
+        if role_has(&store.setup, &target_role, "users.manage") {
+            let admins = store
+                .setup
+                .users
+                .iter()
+                .filter(|u| role_has(&store.setup, &u.role, "users.manage"))
+                .count();
+            if admins <= 1 {
+                return Err(ApiError::bad_request(
+                    "cannot remove the last administrator",
+                ));
+            }
         }
     }
-    store.setup.users.retain(|u| u.name != name);
+    store.setup.users.remove(target);
     Ok(Json(store.setup.clone()))
 }
 
@@ -823,6 +889,7 @@ pub async fn register(
         return Err(ApiError::bad_request("name is required"));
     }
     validate_len("name", &name, MAX_TEXT)?;
+    let username = normalize_username(&body.username).map_err(|msg| ApiError::bad_request(&msg))?;
     let email = body.email.trim().to_lowercase();
     if email.len() > 254 || !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
         return Err(ApiError::bad_request("a valid email is required"));
@@ -840,22 +907,8 @@ pub async fn register(
         if store.accounts.contains_key(&email) {
             return Err(ApiError::conflict("email already registered"));
         }
-        if store
-            .accounts
-            .values()
-            .any(|a| a.name.eq_ignore_ascii_case(&name))
-        {
-            return Err(ApiError::conflict("name already taken"));
-        }
-        if store
-            .setup
-            .users
-            .iter()
-            .any(|u| u.name.eq_ignore_ascii_case(&name))
-        {
-            return Err(ApiError::conflict(
-                "name is reserved by the staff directory",
-            ));
+        if store.email_for_username(&username).is_some() {
+            return Err(ApiError::conflict("username already taken"));
         }
     }
 
@@ -873,27 +926,16 @@ pub async fn register(
     if store.accounts.len() >= MAX_ACCOUNTS {
         return Err(ApiError::forbidden("account limit reached (max 20)"));
     }
-    if store
-        .accounts
-        .values()
-        .any(|a| a.name.eq_ignore_ascii_case(&name))
-    {
-        return Err(ApiError::conflict("name already taken"));
+    if store.email_for_username(&username).is_some() {
+        return Err(ApiError::conflict("username already taken"));
     }
-    if store
-        .setup
-        .users
-        .iter()
-        .any(|u| u.name.eq_ignore_ascii_case(&name))
-    {
-        return Err(ApiError::conflict(
-            "name is reserved by the staff directory",
-        ));
-    }
+    // Display names are labels, so two accounts may share one. The username
+    // is the unique identity.
     store.accounts.insert(
         email.clone(),
         Account {
             name: name.clone(),
+            username: username.clone(),
             email: email.clone(),
             password_hash,
             plan: "free".into(),
@@ -903,6 +945,7 @@ pub async fn register(
     store.setup.users.push(User {
         name: name.clone(),
         role: "Viewer".into(),
+        username: Some(username),
     });
     let token = store.open_session(&email);
     tracing::info!(email = %email, "account registered");
@@ -918,10 +961,17 @@ pub async fn login(
     headers: HeaderMap,
     AppJson(body): AppJson<LoginBody>,
 ) -> Result<Response, ApiError> {
-    let email = body.email.trim().to_lowercase();
-    if email.len() > 254 || !email.contains('@') {
+    // The identifier is an email or the unique username.
+    let identifier = body.email.trim().to_lowercase();
+    if identifier.is_empty() || identifier.len() > 254 {
         return Err(ApiError::unauthorized("invalid email or password"));
     }
+    let email = {
+        let store = s.read().await;
+        store
+            .email_for_login(&identifier)
+            .unwrap_or_else(|| identifier.clone())
+    };
     // Lockout is keyed by account *and* client address so an attacker cannot
     // lock a victim out of their own account from a different IP.
     let attempt_key = format!("{}|{}", email, crate::client_ip(&headers));
@@ -1003,37 +1053,14 @@ fn oauth_callback_url(public_url: &str, provider: &str) -> String {
     )
 }
 
-fn unique_login_name(store: &Store, preferred: &str, email: &str) -> String {
+fn preferred_login_name(preferred: &str, email: &str) -> String {
     let fallback = email.split('@').next().unwrap_or("User");
-    let base: String = if preferred.trim().is_empty() {
+    let base = if preferred.trim().is_empty() {
         fallback
     } else {
         preferred.trim()
-    }
-    .chars()
-    .take(80)
-    .collect();
-
-    let mut candidate = base.clone();
-    let mut n = 2u32;
-    while store
-        .accounts
-        .values()
-        .any(|a| a.name.eq_ignore_ascii_case(&candidate))
-        || store
-            .setup
-            .users
-            .iter()
-            .any(|u| u.name.eq_ignore_ascii_case(&candidate))
-    {
-        candidate = format!("{base} {n}");
-        n += 1;
-        if n > 1000 {
-            candidate = format!("{base} {}", random_hex(3));
-            break;
-        }
-    }
-    candidate
+    };
+    base.chars().take(80).collect()
 }
 
 async fn start_social_login(
@@ -1042,14 +1069,15 @@ async fn start_social_login(
     state_label: &'static str,
     callback_id: &'static str,
     not_configured: &'static str,
-) -> Redirect {
+) -> Response {
     let mut store = s.write().await;
     let Some((client_id, _)) = store
         .oauth
         .credentials(provider)
         .map(|(id, secret)| (id.to_string(), secret.to_string()))
     else {
-        return oauth_login_redirect(&store.oauth.frontend_url, Some(not_configured));
+        return oauth_login_redirect(&store.oauth.frontend_url, Some(not_configured))
+            .into_response();
     };
 
     store.prune_ephemeral();
@@ -1073,11 +1101,16 @@ async fn start_social_login(
             q.append_pair(key, value);
         }
     }
-    Redirect::temporary(url.as_str())
+    let mut response = Redirect::temporary(url.as_str()).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&oauth_state_cookie(&state)) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 async fn consume_social_state(
     s: &AppState,
+    headers: &HeaderMap,
     state: Option<String>,
     expected: &str,
     provider_name: &str,
@@ -1085,6 +1118,13 @@ async fn consume_social_state(
     let mut store = s.write().await;
     store.prune_ephemeral();
     let state = state.ok_or_else(|| ApiError::bad_request("missing state"))?;
+    // The state must be the one this browser started: the single-use server
+    // entry alone does not prevent login CSRF via an attacker-supplied callback.
+    if cookie_value(headers, OAUTH_STATE_COOKIE) != Some(state.as_str()) {
+        return Err(ApiError::bad_request(
+            "OAuth state does not match this browser",
+        ));
+    }
     let entry = store
         .oauth_states
         .get(&state)
@@ -1125,11 +1165,13 @@ async fn finish_social_login(
                 oauth_login_redirect(frontend_url, Some("registration_full")).into_response(),
             );
         }
-        let name = unique_login_name(&store, preferred_name, email);
+        let name = preferred_login_name(preferred_name, email);
+        let username = store.unique_username(email, Some(email));
         store.accounts.insert(
             email.to_string(),
             Account {
                 name: name.clone(),
+                username: username.clone(),
                 email: email.to_string(),
                 password_hash: String::new(),
                 plan: "free".into(),
@@ -1139,6 +1181,7 @@ async fn finish_social_login(
         store.setup.users.push(User {
             name,
             role: "Viewer".into(),
+            username: Some(username),
         });
         store.open_session(email)
     };
@@ -1146,11 +1189,11 @@ async fn finish_social_login(
     let cookie = session_cookie(&token, SESSION_MAX_AGE_SECS);
     let mut response =
         Redirect::to(&format!("{}/", frontend_url.trim_end_matches('/'))).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie)
-            .map_err(|_| ApiError::internal("cannot set the session cookie"))?,
-    );
+    for value in [cookie, clear_oauth_state_cookie()] {
+        let header = HeaderValue::from_str(&value)
+            .map_err(|_| ApiError::internal("cannot set the session cookie"))?;
+        response.headers_mut().append(header::SET_COOKIE, header);
+    }
     tracing::info!(email = %email, provider, "OAuth login");
     Ok(response)
 }
@@ -1164,7 +1207,7 @@ pub async fn google_login_status(State(s): State<AppState>) -> Json<Value> {
 }
 
 /// `GET /api/auth/oauth/google/start` — redirect the browser to Google.
-pub async fn google_login_start(State(s): State<AppState>) -> Redirect {
+pub async fn google_login_start(State(s): State<AppState>) -> Response {
     start_social_login(
         &s,
         &crate::oauth::GOOGLE_LOGIN,
@@ -1184,7 +1227,7 @@ pub async fn github_login_status(State(s): State<AppState>) -> Json<Value> {
 }
 
 /// `GET /api/auth/oauth/github/start` — redirect the browser to GitHub.
-pub async fn github_login_start(State(s): State<AppState>) -> Redirect {
+pub async fn github_login_start(State(s): State<AppState>) -> Response {
     start_social_login(
         &s,
         &crate::oauth::GITHUB_LOGIN,
@@ -1198,6 +1241,7 @@ pub async fn github_login_start(State(s): State<AppState>) -> Redirect {
 /// `GET /api/auth/oauth/google/callback` — exchange the code and open a session.
 pub async fn google_login_callback(
     State(s): State<AppState>,
+    headers: HeaderMap,
     AppQuery(q): AppQuery<OAuthCallbackQuery>,
 ) -> Result<Response, ApiError> {
     let OAuthCallbackQuery {
@@ -1205,7 +1249,7 @@ pub async fn google_login_callback(
     } = q;
     // Validate and consume the single-use state before any network I/O.
     let (oauth, allow_registration) =
-        consume_social_state(&s, state, GOOGLE_LOGIN_STATE, "Google").await?;
+        consume_social_state(&s, &headers, state, GOOGLE_LOGIN_STATE, "Google").await?;
 
     if error.is_some() {
         return Ok(
@@ -1322,6 +1366,7 @@ pub async fn google_login_callback(
 /// `GET /api/auth/oauth/github/callback` — exchange the code and open a session.
 pub async fn github_login_callback(
     State(s): State<AppState>,
+    headers: HeaderMap,
     AppQuery(q): AppQuery<OAuthCallbackQuery>,
 ) -> Result<Response, ApiError> {
     let OAuthCallbackQuery {
@@ -1329,7 +1374,7 @@ pub async fn github_login_callback(
     } = q;
     // Validate and consume the single-use state before any network I/O.
     let (oauth, allow_registration) =
-        consume_social_state(&s, state, GITHUB_LOGIN_STATE, "GitHub").await?;
+        consume_social_state(&s, &headers, state, GITHUB_LOGIN_STATE, "GitHub").await?;
 
     if error.is_some() {
         return Ok(
@@ -1586,19 +1631,27 @@ pub async fn list_accounts(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "users.manage")?;
-    let accounts: Vec<(String, String)> = store
+    let accounts: Vec<(String, String, String)> = store
         .accounts
         .values()
-        .map(|a| (a.email.clone(), a.name.clone()))
+        .map(|a| (a.email.clone(), a.name.clone(), a.username.clone()))
         .collect();
     let mut rows: Vec<serde_json::Value> = accounts
         .into_iter()
-        .map(|(email, name)| {
+        .map(|(email, name, username)| {
             let sessions = store.live_session_count(&email);
-            json!({ "name": name, "email": email, "sessions": sessions })
+            json!({ "name": name, "username": username, "email": email, "sessions": sessions })
         })
         .collect();
-    rows.sort_by_key(|row| row["name"].as_str().unwrap_or_default().to_lowercase());
+    rows.sort_by(|a, b| {
+        let key = |row: &serde_json::Value| {
+            (
+                row["name"].as_str().unwrap_or_default().to_lowercase(),
+                row["username"].as_str().unwrap_or_default().to_lowercase(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
     Ok(Json(json!(rows)))
 }
 
@@ -1619,19 +1672,23 @@ pub async fn delete_account(
         return Err(ApiError::not_found("account not found"));
     };
     if store.setup.auth_required {
-        let admins: Vec<String> = store
-            .setup
-            .users
-            .iter()
-            .filter(|u| role_has(&store.setup, &u.role, "users.manage"))
-            .map(|u| u.name.clone())
-            .collect();
+        let is_admin = role_has(
+            &store.setup,
+            &store.role_for_account(&email),
+            "users.manage",
+        );
         let admin_accounts = store
             .accounts
             .values()
-            .filter(|a| admins.contains(&a.name))
+            .filter(|candidate| {
+                role_has(
+                    &store.setup,
+                    &store.role_for_account(&candidate.email),
+                    "users.manage",
+                )
+            })
             .count();
-        if admins.contains(&account.name) && admin_accounts <= 1 {
+        if is_admin && admin_accounts <= 1 {
             return Err(ApiError::bad_request(
                 "cannot delete the last administrator account",
             ));
@@ -1639,10 +1696,16 @@ pub async fn delete_account(
     }
     store.accounts.remove(&email);
     store.sessions.retain(|_, session| session.email != email);
-    store
-        .setup
-        .users
-        .retain(|u| !u.name.eq_ignore_ascii_case(&account.name));
+    store.setup.users.retain(|user| {
+        if account.username.is_empty() {
+            !(user.username.is_none() && user.name.eq_ignore_ascii_case(&account.name))
+        } else {
+            !user
+                .username
+                .as_deref()
+                .is_some_and(|handle| handle.eq_ignore_ascii_case(&account.username))
+        }
+    });
     for post in store.posts.iter_mut() {
         if post
             .locked_by
@@ -1656,10 +1719,55 @@ pub async fn delete_account(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// `POST /api/auth/accounts/{email}/reset-password` — admin-issued temporary
+/// password. The operator shares it with the user; all existing sessions for
+/// that account are revoked. Self-service reset needs an email provider, so
+/// this is the pilot-safe recovery path.
+pub async fn reset_account_password(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(email): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let email = email.trim().to_lowercase();
+    let caller = {
+        let mut store = s.write().await;
+        require_perm(&mut store, &headers, "users.manage")?
+    };
+    if caller.as_deref() == Some(email.as_str()) {
+        return Err(ApiError::bad_request(
+            "use the change-password form for your own account",
+        ));
+    }
+    {
+        let store = s.read().await;
+        if !store.accounts.contains_key(&email) {
+            return Err(ApiError::not_found("account not found"));
+        }
+    }
+
+    let password = format!("cp-{}", random_hex(6));
+    let password_for_hash = password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password_for_hash))
+        .await
+        .map_err(|_| ApiError::internal("password hashing failed"))?;
+
+    let mut store = s.write().await;
+    let Some(account) = store.accounts.get_mut(&email) else {
+        return Err(ApiError::not_found("account not found"));
+    };
+    account.password_hash = password_hash;
+    store.sessions.retain(|_, session| session.email != email);
+    tracing::info!(email = %email, "account password reset by admin");
+    Ok(Json(json!({
+        "ok": true,
+        "temporaryPassword": password,
+    })))
+}
+
 /// Updates the caller's own display name. Needs a live session (even in demo
-/// mode) but no permission — everyone can edit their own profile. Renaming the
-/// matching directory entry keeps the role mapping intact, and active post
-/// locks held under the old name are rewritten so they are not orphaned.
+/// mode) but no permission — everyone can edit their own profile. Display
+/// names may repeat; the username stays the identity. The directory entry is
+/// matched by username so a duplicate name can never steal another role.
 pub async fn update_profile(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1672,13 +1780,11 @@ pub async fn update_profile(
         return Err(ApiError::bad_request("name is required"));
     }
     validate_len("name", &name, MAX_TEXT)?;
-    if store
+    let username = store
         .accounts
-        .values()
-        .any(|a| a.email != email && a.name.eq_ignore_ascii_case(&name))
-    {
-        return Err(ApiError::conflict("name already taken"));
-    }
+        .get(&email)
+        .map(|account| account.username.clone())
+        .unwrap_or_default();
     let old_name = {
         let account = store
             .accounts
@@ -1689,19 +1795,14 @@ pub async fn update_profile(
         old
     };
     if old_name != name {
-        let old_entry = store.setup.users.iter().position(|u| u.name == old_name);
-        let new_entry = store.setup.users.iter().position(|u| u.name == name);
-        match (old_entry, new_entry) {
-            (Some(i), Some(j)) if i != j => {
-                return Err(ApiError::conflict("name is already in use"));
-            }
-            (Some(i), _) => {
-                store.setup.users[i].name = name.clone();
-            }
-            (None, Some(_)) => {
-                return Err(ApiError::conflict("name is already in use"));
-            }
-            (None, None) => {}
+        if let Some(user) = store.setup.users.iter_mut().find(|user| {
+            !username.is_empty()
+                && user
+                    .username
+                    .as_deref()
+                    .is_some_and(|handle| handle.eq_ignore_ascii_case(&username))
+        }) {
+            user.name = name.clone();
         }
         for post in store.posts.iter_mut() {
             if post.locked_by.as_deref() == Some(old_name.as_str()) {
@@ -2460,6 +2561,75 @@ pub struct ImageUploadBody {
     pub kind: String,
 }
 
+async fn create_new_brand_image_file(
+    dir: &std::path::Path,
+    slug: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<String, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut n = 2;
+    let mut file = format!("{slug}.{ext}");
+    loop {
+        let path = dir.join(&file);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(mut handle) => {
+                if handle.write_all(bytes).await.is_err() {
+                    drop(handle);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Err(ApiError::internal("cannot store image"));
+                }
+                return Ok(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                file = format!("{slug}-{n}.{ext}");
+                n += 1;
+            }
+            Err(_) => return Err(ApiError::internal("cannot store image")),
+        }
+    }
+}
+
+fn create_new_brand_font_file(
+    dir: &std::path::Path,
+    slug: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<String, ApiError> {
+    use std::io::Write;
+
+    let mut n = 2;
+    let mut file = format!("{slug}.{ext}");
+    loop {
+        let path = dir.join(&file);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut handle) => {
+                if handle.write_all(bytes).is_err() {
+                    drop(handle);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(ApiError::internal("cannot store font"));
+                }
+                return Ok(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                file = format!("{slug}-{n}.{ext}");
+                n += 1;
+            }
+            Err(_) => return Err(ApiError::internal("cannot store font")),
+        }
+    }
+}
+
 /// `POST /api/brand/images` — uploads a logo/moodboard image and returns its
 /// URL, which the caller then stores in the brand kit.
 pub async fn upload_brand_image(
@@ -2507,20 +2677,22 @@ pub async fn upload_brand_image(
     check_image_bounds(&kind, width, height)?;
 
     let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
-    let mut file = format!("{}.{}", image_slug(stem), ext);
-    let mut n = 2;
+    let slug = image_slug(stem);
+    let file;
     if let Some(r2) = r2 {
-        while r2.head(&crate::storage::image_key(&file)).await? {
-            file = format!("{}-{n}.{ext}", image_slug(stem));
+        let mut candidate = format!("{slug}.{ext}");
+        let mut n = 2;
+        while r2.head(&crate::storage::image_key(&candidate)).await? {
+            candidate = format!("{slug}-{n}.{ext}");
             n += 1;
         }
-        let key = crate::storage::image_key(&file);
+        let key = crate::storage::image_key(&candidate);
         r2.put(&key, bytes.clone(), mime).await?;
         if let Some(db) = db {
             if let Err(error) = crate::repo::record_media_asset(
                 &db,
                 &workspace_id,
-                &file,
+                &candidate,
                 "image",
                 &key,
                 mime,
@@ -2528,24 +2700,16 @@ pub async fn upload_brand_image(
             )
             .await
             {
-                tracing::warn!(%error, image = %file, "cannot record image media asset");
+                tracing::warn!(%error, image = %candidate, "cannot record image media asset");
             }
         }
+        file = candidate;
     } else {
         let dir = dir.expect("checked above");
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|_| ApiError::internal("cannot create image storage"))?;
-        while tokio::fs::try_exists(dir.join(&file))
-            .await
-            .unwrap_or(false)
-        {
-            file = format!("{}-{n}.{ext}", image_slug(stem));
-            n += 1;
-        }
-        tokio::fs::write(dir.join(&file), &bytes)
-            .await
-            .map_err(|_| ApiError::internal("cannot store image"))?;
+        file = create_new_brand_image_file(&dir, &slug, ext, &bytes).await?;
     }
     tracing::info!(image = %file, bytes = bytes.len(), width, height, kind = %kind, "brand image uploaded");
     Ok(Json(serde_json::json!({
@@ -3268,15 +3432,7 @@ pub async fn upload_font(
     let assets = tokio::task::spawn_blocking(move || -> Result<Vec<FontAsset>, ApiError> {
         std::fs::create_dir_all(&dir)
             .map_err(|_| ApiError::internal("cannot create font storage"))?;
-        let base = format!("{}.{}", font_slug(&stem), ext);
-        let mut file = base.clone();
-        let mut n = 2;
-        while dir.join(&file).exists() {
-            file = format!("{}-{n}.{ext}", font_slug(&stem));
-            n += 1;
-        }
-        std::fs::write(dir.join(&file), &bytes)
-            .map_err(|_| ApiError::internal("cannot store font"))?;
+        let file = create_new_brand_font_file(&dir, &font_slug(&stem), &ext, &bytes)?;
         let mut manifest = load_manifest(&dir);
         manifest.retain(|m| m.name != file);
         manifest.push(FontMeta {
@@ -4235,6 +4391,9 @@ pub async fn delete_content(
         return Err(ApiError::not_found("content not found"));
     }
     store.content_workspace.remove(&id);
+    // Public review links must not outlive their content. The public endpoint
+    // already returns 404, but deleting the rows avoids orphaned PII/comments.
+    store.reviews.retain(|review| review.content_id != id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -4367,6 +4526,105 @@ pub async fn restore_content_revision(
     Ok(Json(content_view(content.clone())))
 }
 
+// ---- social publishing (Meta Facebook Page MVP) ----
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SocialPublishBody {
+    /// Only "facebook" is supported in the MVP.
+    pub platform: String,
+    /// Optional override; falls back to the content title/excerpt.
+    pub message: String,
+    /// Optional link to include in the Page post.
+    pub link: String,
+}
+
+/// `POST /api/content/{id}/social-publish` — publishes the content to the
+/// workspace's connected Facebook Page. The content itself is not modified.
+pub async fn publish_content_social(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    AppJson(body): AppJson<SocialPublishBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut store = s.write().await;
+    let account = require_perm(&mut store, &headers, "content.publish")?;
+    if let Some(email) = account.as_deref() {
+        let plan = store
+            .accounts
+            .get(email)
+            .map(|account| account.plan.as_str())
+            .unwrap_or("free");
+        if !crate::billing::allows_social_publish(plan) {
+            return Err(ApiError::forbidden(
+                "social publishing is not included in this plan",
+            ));
+        }
+    }
+    let ws_id = active_workspace_id(&store, &headers)?;
+    if Store::scoped_workspace(&store.content_workspace, &id) != ws_id.as_str() {
+        return Err(ApiError::not_found("content not found"));
+    }
+    let content = store
+        .content
+        .iter()
+        .find(|content| content.id == id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("content not found"))?;
+
+    let platform = if body.platform.trim().is_empty() {
+        "facebook"
+    } else {
+        body.platform.trim()
+    };
+    if platform != "facebook" {
+        return Err(ApiError::bad_request(
+            "only facebook publishing is supported",
+        ));
+    }
+
+    let page_id = store
+        .workspace(&ws_id)
+        .and_then(|workspace| workspace.connections.iter().find(|c| c.id == "meta"))
+        .filter(|connection| connection.status == "connected" && !connection.external_id.is_empty())
+        .map(|connection| connection.external_id.clone())
+        .ok_or_else(|| ApiError::bad_request("connect a Meta Page before publishing"))?;
+    let page_token = store
+        .platform_token(&ws_id, "meta")
+        .ok_or_else(|| ApiError::bad_request("connect a Meta Page before publishing"))?;
+    let oauth = store.oauth.clone();
+    let graph_base = oauth.graph_base.clone();
+    let default_message = if content.excerpt.trim().is_empty() {
+        content.title.clone()
+    } else {
+        format!("{}\n\n{}", content.title, content.excerpt)
+    };
+    let message = if body.message.trim().is_empty() {
+        default_message
+    } else {
+        body.message.trim().to_string()
+    };
+    let link = body.link.trim();
+    let link = if link.is_empty() {
+        None
+    } else {
+        Some(link.to_string())
+    };
+    drop(store);
+
+    let result = crate::social::publish_facebook_page(
+        oauth.http(),
+        &graph_base,
+        &page_id,
+        &page_token,
+        &message,
+        link.as_deref(),
+    )
+    .await
+    .map_err(|error| ApiError::bad_request(&format!("facebook publish failed: {error}")))?;
+    Ok(Json(json!(result)))
+}
+
 // ---- public delivery (published content only) ----
 
 // The public reader has no tenant identifier yet. The index stays limited to
@@ -4447,6 +4705,7 @@ pub async fn create_account(
         body.password.clone()
     };
 
+    let username;
     {
         let mut store = s.write().await;
         require_perm(&mut store, &headers, "users.manage")?;
@@ -4459,25 +4718,39 @@ pub async fn create_account(
         if store.accounts.contains_key(&email) {
             return Err(ApiError::conflict("email already registered"));
         }
-        if store
-            .accounts
-            .values()
-            .any(|a| a.name.eq_ignore_ascii_case(&name))
-        {
-            return Err(ApiError::conflict("name already taken"));
+        username = if body.username.trim().is_empty() {
+            // Older admin clients did not send a username; derive one from the
+            // email instead of rejecting the request.
+            store.unique_username(&email, Some(&email))
+        } else {
+            normalize_username(&body.username).map_err(|msg| ApiError::bad_request(&msg))?
+        };
+        if store.email_for_username(&username).is_some() {
+            return Err(ApiError::conflict("username already taken"));
         }
-        // Assign/replace the directory role for this client.
+        // Display names may repeat; username is the unique directory key.
         if let Some(user) = store
             .setup
             .users
             .iter_mut()
-            .find(|u| u.name.eq_ignore_ascii_case(&name))
+            .find(|u| u.username.as_deref() == Some(username.as_str()))
         {
+            user.name = name.clone();
             user.role = role.clone();
+        } else if let Some(user) = store
+            .setup
+            .users
+            .iter_mut()
+            .find(|u| u.username.is_none() && u.name.eq_ignore_ascii_case(&name))
+        {
+            user.name = name.clone();
+            user.role = role.clone();
+            user.username = Some(username.clone());
         } else {
             store.setup.users.push(User {
                 name: name.clone(),
                 role: role.clone(),
+                username: Some(username.clone()),
             });
         }
     }
@@ -4494,20 +4767,24 @@ pub async fn create_account(
     if store.accounts.len() >= MAX_ACCOUNTS {
         return Err(ApiError::forbidden("account limit reached (max 20)"));
     }
+    if store.email_for_username(&username).is_some() {
+        return Err(ApiError::conflict("username already taken"));
+    }
     store.accounts.insert(
         email.clone(),
         Account {
             name: name.clone(),
+            username: username.clone(),
             email: email.clone(),
             password_hash,
             plan: "free".into(),
             last_active: None,
         },
     );
-    tracing::info!(email = %email, role = %role, "account created by admin");
+    tracing::info!(email = %email, username = %username, role = %role, "account created by admin");
     Ok(Json(json!({
         "ok": true,
-        "account": { "name": name, "email": email, "role": role, "sessions": 0 },
+        "account": { "name": name, "username": username, "email": email, "role": role, "sessions": 0 },
         "temporaryPassword": if generated { Some(password) } else { None },
     })))
 }

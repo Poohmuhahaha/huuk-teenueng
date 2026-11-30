@@ -18,17 +18,17 @@ const planDisplay = computed(() => {
   const p = currentUser.value?.plan?.toLowerCase() ?? 'free'
   switch (p) {
     case 'starter':
-      return { name: 'Starter', desc: 'Creator & Freelance Suite (฿390/ด.)', badge: 'bg-emerald-500/15 text-emerald-700' }
+      return { name: 'Starter', desc: 'Creator & Freelance Suite · 1 workspace / 1 user (฿390/ด.)', badge: 'bg-emerald-500/15 text-emerald-700' }
     case 'growth':
     case 'pro':
-      return { name: 'Growth', desc: 'SME Marketing Team Suite (฿1,290/ด.)', badge: 'bg-sky-500/15 text-sky-700' }
+      return { name: 'Growth', desc: 'SME Marketing Team Suite · 5 workspaces / 5 members (฿1,290/ด.)', badge: 'bg-sky-500/15 text-sky-700' }
     case 'agency':
     case 'business':
-      return { name: 'Agency Pro', desc: 'The Wedge Proofing & Guest Portal (฿3,900/ด.)', badge: 'bg-ink text-surface' }
+      return { name: 'Agency Pro', desc: 'Client workspaces, review links & team roles · 20 workspaces / 20 members (฿3,900/ด.)', badge: 'bg-ink text-surface' }
     case 'enterprise':
-      return { name: 'Enterprise', desc: 'Unlimited Multi-Brand Operations (฿8,900/ด.)', badge: 'bg-purple-500/15 text-purple-700' }
+      return { name: 'Enterprise', desc: 'Multi-brand workspaces · 50 workspaces / 50 members (฿8,900/ด.)', badge: 'bg-purple-500/15 text-purple-700' }
     default:
-      return { name: 'Free', desc: 'Community Edition (Local Planner)', badge: 'bg-wash text-muted border border-line' }
+      return { name: 'Free', desc: 'Community Edition · 1 workspace / 1 user', badge: 'bg-wash text-muted border border-line' }
   }
 })
 

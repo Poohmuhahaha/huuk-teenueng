@@ -106,6 +106,14 @@ export function useDeleteAccount() {
   })
 }
 
+export function useResetAccountPassword() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (email: string) => api.resetAccountPassword(email),
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.accounts }),
+  })
+}
+
 // ---- permissions ----
 
 export function usePermission(): {
@@ -698,7 +706,7 @@ export function usePublicContent(slug: MaybeRef<string>) {
 export function useCreateAccount() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (v: { name: string; email: string; role: string; password?: string }) => api.createAccount(v),
+    mutationFn: (v: { name: string; username?: string; email: string; role: string; password?: string }) => api.createAccount(v),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: qk.accounts })
       qc.invalidateQueries({ queryKey: qk.setup })

@@ -14,13 +14,19 @@ export const isLoggedIn = computed(() => currentUser.value !== null)
 export const currentName = computed<string | null>(() => currentUser.value?.name ?? null)
 export const currentRole = computed<string | null>(() => currentUser.value?.role ?? null)
 
-export async function login(email: string, password: string): Promise<User> {
-  const res = await api.login(email, password)
+/** `identifier` is the account email or its unique username. */
+export async function login(identifier: string, password: string): Promise<User> {
+  const res = await api.login(identifier, password)
   startSession(res.user)
   return res.user
 }
 
-export async function register(v: { name: string; email: string; password: string }): Promise<User> {
+export async function register(v: {
+  name: string
+  username: string
+  email: string
+  password: string
+}): Promise<User> {
   const res = await api.register(v)
   startSession(res.user)
   return res.user

@@ -11,6 +11,7 @@ import WorkspaceSetupPage from '@/pages/WorkspaceSetupPage.vue'
 // the main application bundle stays lean and fast.
 const ComponentsPage = () => import('@/pages/ComponentsPage.vue')
 const ReadPage = () => import('@/pages/ReadPage.vue')
+const ReviewPage = () => import('@/pages/ReviewPage.vue')
 const NotFoundPage = () => import('@/pages/NotFoundPage.vue')
 
 // One sheet, one route — routes derived from the hub registry (compact IA).
@@ -74,6 +75,8 @@ const routes: RouteRecordRaw[] = [
   // Public published-content reader (no app shell).
   { path: '/read', component: ReadPage, meta: { standalone: true, public: true } },
   { path: '/read/:slug', component: ReadPage, meta: { standalone: true, public: true } },
+  // Public review link (no app shell, no login required).
+  { path: '/review/:token', component: ReviewPage, meta: { standalone: true, public: true } },
   // Design-system gallery (dev reference).
   { path: '/components', component: ComponentsPage, meta: { standalone: true, public: true } },
   { path: '/:pathMatch(.*)*', component: NotFoundPage },

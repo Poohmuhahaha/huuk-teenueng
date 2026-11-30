@@ -35,10 +35,18 @@ async function resetAuth(): Promise<void> {
   await logout()
 }
 
-// Viewer Vic (added to the directory in the first test) needs a real account;
-// registering a name outside the directory would also yield the Viewer role.
+// Viewer Vic is created by the owner (public registration may not claim a
+// staff-directory display name, which is the role lookup key).
 async function ensureViewer(): Promise<void> {
-  await api.register({ name: 'Viewer Vic', email: 'viewer@studio.local', password: 'demo12345678' }).catch(() => undefined)
+  const owner = await login('owner@studio.local', 'demo1234')
+  expect(owner.role).toBe('Owner')
+  await api.createAccount({
+    name: 'Viewer Vic',
+    email: 'viewer@studio.local',
+    role: 'Viewer',
+    password: 'demo12345678',
+  }).catch(() => undefined)
+  await logout()
 }
 
 describe('permissions (authRequired + roles)', () => {

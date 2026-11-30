@@ -477,6 +477,8 @@ async fn ads_mirror_is_isolated_per_workspace() {
     {
         let mut store = state.write().await;
         store.setup.auth_required = true;
+        // This fixture intentionally creates a second workspace.
+        store.accounts.get_mut("owner@studio.local").unwrap().plan = "agency".into();
     }
     let app = app(state);
     let token = login(app.clone(), "owner@studio.local", "demo1234").await;
@@ -1220,7 +1222,7 @@ async fn register_validates_and_creates_an_account() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Newbie", "email": "new@test.local", "password": "short"
+            "name": "Newbie", "username": "new", "email": "new@test.local", "password": "short"
         }),
     )
     .await;
@@ -1231,7 +1233,7 @@ async fn register_validates_and_creates_an_account() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Newbie", "email": "no-at-sign", "password": "longenough123"
+            "name": "Newbie", "username": "no-at-sign", "email": "no-at-sign", "password": "longenough123"
         }),
     )
     .await;
@@ -1242,7 +1244,7 @@ async fn register_validates_and_creates_an_account() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "  ", "email": "new@test.local", "password": "longenough123"
+            "name": "  ", "username": "new", "email": "new@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -1253,7 +1255,7 @@ async fn register_validates_and_creates_an_account() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Newbie", "email": "New@Test.Local", "password": "longenough123"
+            "name": "Newbie", "username": "new", "email": "New@Test.Local", "password": "longenough123"
         }),
     )
     .await;
@@ -1281,7 +1283,7 @@ async fn register_validates_and_creates_an_account() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Other", "email": "new@test.local", "password": "longenough123"
+            "name": "Other", "username": "new", "email": "new@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -1289,7 +1291,7 @@ async fn register_validates_and_creates_an_account() {
 }
 
 #[tokio::test]
-async fn register_rejects_directory_names() {
+async fn register_allows_directory_display_names() {
     let app = app(new_state());
 
     let listed = send(
@@ -1303,29 +1305,29 @@ async fn register_rejects_directory_names() {
     .await;
     assert_eq!(listed.status(), StatusCode::OK);
 
-    let hijack = send(
+    // Display names are labels: an account may share one with the directory.
+    let registered = send(
         app.clone(),
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "dir editor", "email": "dir@test.local", "password": "longenough123"
+            "name": "dir editor", "username": "dir", "email": "dir@test.local", "password": "longenough123"
         }),
     )
     .await;
-    assert_eq!(hijack.status(), StatusCode::CONFLICT);
-    assert!(body_json(hijack).await["error"]
-        .as_str()
-        .unwrap()
-        .contains("directory"));
+    assert_eq!(registered.status(), StatusCode::OK);
+    let body = body_json(registered).await;
+    assert_eq!(body["user"]["name"], "dir editor");
+    assert_eq!(body["user"]["username"], "dir");
 
     let setup = body_json(get(app, "/api/setup").await).await;
-    let user = setup["users"]
-        .as_array()
-        .unwrap()
+    let users = setup["users"].as_array().unwrap();
+    assert!(users
         .iter()
-        .find(|u| u["name"] == "Dir Editor")
-        .unwrap();
-    assert_eq!(user["role"], "Editor");
+        .any(|u| u["name"] == "Dir Editor" && u["role"] == "Editor" && u["username"].is_null()));
+    assert!(users
+        .iter()
+        .any(|u| u["name"] == "dir editor" && u["role"] == "Viewer" && u["username"] == "dir"));
 }
 
 #[tokio::test]
@@ -1337,7 +1339,7 @@ async fn deleted_account_name_cannot_reclaim_its_role() {
         "POST",
         "/api/auth/accounts",
         serde_json::json!({
-            "name": "Claim Target", "email": "claim@test.local",
+            "name": "Claim Target", "username": "claim", "email": "claim@test.local",
             "role": "Editor", "password": "longenough123"
         }),
     )
@@ -1418,7 +1420,7 @@ async fn deleted_account_name_cannot_reclaim_its_role() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "claim target", "email": "reclaim@test.local", "password": "longenough123"
+            "name": "claim target", "username": "reclaim", "email": "reclaim@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -1435,7 +1437,7 @@ async fn normal_registration_gets_viewer() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Fresh Face", "email": "fresh@test.local", "password": "longenough123"
+            "name": "Fresh Face", "username": "fresh", "email": "fresh@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -1535,7 +1537,7 @@ async fn plan_is_selectable_per_account() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Plan Tester", "email": "plan@test.local", "password": "longenough123"
+            "name": "Plan Tester", "username": "plan", "email": "plan@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -1593,7 +1595,7 @@ async fn plan_changes_require_users_manage() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Plan Viewer", "email": "plan-viewer@test.local",
+            "name": "Plan Viewer", "username": "plan-viewer", "email": "plan-viewer@test.local",
             "password": "longenough123"
         }),
     )
@@ -2117,7 +2119,7 @@ async fn role_permissions_are_enforced() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Viewer Val", "email": "viewer@test.local", "password": "viewerpass123"
+            "name": "Viewer Val", "username": "viewer", "email": "viewer@test.local", "password": "viewerpass123"
         }),
     )
     .await;
@@ -2316,7 +2318,7 @@ async fn roles_can_be_edited_and_guarded() {
 }
 
 #[tokio::test]
-async fn register_rejects_duplicate_display_name() {
+async fn register_allows_duplicate_display_names_but_rejects_duplicate_usernames() {
     let app = app(new_state());
 
     let first = send(
@@ -2324,7 +2326,7 @@ async fn register_rejects_duplicate_display_name() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Shared Name", "email": "shared1@test.local", "password": "longenough123"
+            "name": "Shared Name", "username": "shared1", "email": "shared1@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -2335,14 +2337,32 @@ async fn register_rejects_duplicate_display_name() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Shared Name", "email": "shared2@test.local", "password": "longenough123"
+            "name": "Shared Name", "username": "shared2", "email": "shared2@test.local", "password": "longenough123"
         }),
     )
     .await;
-    assert_eq!(second.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(second).await["error"], "name already taken");
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = body_json(second).await;
+    assert_eq!(second_body["user"]["name"], "Shared Name");
+    assert_eq!(second_body["user"]["username"], "shared2");
 
-    let setup = body_json(get(app, "/api/setup").await).await;
+    // Usernames are the unique identity (case-insensitive).
+    let duplicate = send(
+        app.clone(),
+        "POST",
+        "/api/auth/register",
+        serde_json::json!({
+            "name": "Another Label", "username": "Shared1", "email": "shared3@test.local", "password": "longenough123"
+        }),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(duplicate).await["error"],
+        "username already taken"
+    );
+
+    let setup = body_json(get(app.clone(), "/api/setup").await).await;
     assert_eq!(
         setup["users"]
             .as_array()
@@ -2350,8 +2370,19 @@ async fn register_rejects_duplicate_display_name() {
             .iter()
             .filter(|u| u["name"] == "Shared Name")
             .count(),
-        1
+        2
     );
+
+    // Usernames can be used as the login identifier.
+    let login = send(
+        app,
+        "POST",
+        "/api/auth/login",
+        serde_json::json!({ "email": "shared1", "password": "longenough123" }),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    assert_eq!(body_json(login).await["user"]["username"], "shared1");
 }
 
 #[tokio::test]
@@ -2376,7 +2407,7 @@ async fn accounts_can_be_listed_and_revoked() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Revoke Me", "email": "revoke@test.local", "password": "revokeme12345"
+            "name": "Revoke Me", "username": "revoke", "email": "revoke@test.local", "password": "revokeme12345"
         }),
     )
     .await;
@@ -2680,7 +2711,7 @@ async fn role_patch_is_guarded() {
 }
 
 #[tokio::test]
-async fn profile_update_requires_session_and_unique_name() {
+async fn profile_update_requires_session_and_allows_duplicate_names() {
     let app = app(new_state());
 
     // no session → 401 even in demo mode (profile editing is per-account)
@@ -2705,7 +2736,8 @@ async fn profile_update_requires_session_and_unique_name() {
     .await;
     assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
 
-    let taken = send_auth(
+    // Display names may repeat; the role follows the unique username.
+    let duplicate = send_auth(
         app.clone(),
         "PATCH",
         "/api/auth/profile",
@@ -2713,8 +2745,10 @@ async fn profile_update_requires_session_and_unique_name() {
         serde_json::json!({ "name": "Studio Owner" }),
     )
     .await;
-    assert_eq!(taken.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(taken).await["error"], "name already taken");
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    let duplicate = body_json(duplicate).await;
+    assert_eq!(duplicate["user"]["name"], "Studio Owner");
+    assert_eq!(duplicate["user"]["role"], "Editor");
 
     let renamed = send_auth(
         app.clone(),
@@ -3021,6 +3055,170 @@ async fn github_login_status_and_start_when_configured() {
         !location.contains("gh-secret"),
         "client secret must never leave the server: {location}"
     );
+}
+
+#[tokio::test]
+async fn social_login_start_binds_state_to_a_browser_cookie() {
+    let state = new_state();
+    {
+        let mut store = state.write().await;
+        store
+            .oauth
+            .set_credentials("google", "google-client-id", "google-secret");
+    }
+    let app = app(state);
+    let start = get(app, "/api/auth/oauth/google/start").await;
+    assert_eq!(start.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = start
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let state_value = url::Url::parse(&location)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.to_string())
+        .expect("state parameter");
+    let cookie = start
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        cookie.contains(&format!("cp_oauth_state={state_value}")),
+        "{cookie}"
+    );
+    assert!(cookie.contains("HttpOnly"), "{cookie}");
+    assert!(cookie.contains("SameSite=Lax"), "{cookie}");
+}
+
+#[tokio::test]
+async fn social_login_callback_rejects_a_state_from_another_browser() {
+    let state = new_state();
+    {
+        let mut store = state.write().await;
+        store
+            .oauth
+            .set_credentials("google", "google-client-id", "google-secret");
+    }
+    let app = app(state);
+    let start = get(app.clone(), "/api/auth/oauth/google/start").await;
+    let location = start
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let state_value = url::Url::parse(&location)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.to_string())
+        .expect("state parameter");
+    let callback = format!("/api/auth/oauth/google/callback?code=demo&state={state_value}");
+
+    let missing = get(app.clone(), &callback).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let wrong = app
+        .oneshot(
+            Request::builder()
+                .uri(&callback)
+                .header("cookie", "cp_oauth_state=st-not-this-browser")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn admin_can_reset_an_account_password_and_sessions_are_revoked() {
+    let app = app(new_state());
+    let owner = login(app.clone(), "owner@studio.local", "demo1234").await;
+    let email = "reset-target@test.local";
+    let created = send_auth(
+        app.clone(),
+        "POST",
+        "/api/auth/accounts",
+        Some(&owner),
+        serde_json::json!({
+            "name": "Reset Target",
+            "email": email,
+            "role": "Client",
+            "password": "targetpass12",
+        }),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+
+    let target_session = login(app.clone(), email, "targetpass12").await;
+
+    let reset = send_auth(
+        app.clone(),
+        "POST",
+        &format!("/api/auth/accounts/{email}/reset-password"),
+        Some(&owner),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::OK);
+    let temporary = body_json(reset).await["temporaryPassword"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(temporary.len() >= 12, "{temporary}");
+
+    let old = send(
+        app.clone(),
+        "POST",
+        "/api/auth/login",
+        serde_json::json!({ "email": email, "password": "targetpass12" }),
+    )
+    .await;
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+
+    let fresh = login(app.clone(), email, &temporary).await;
+    assert!(!fresh.is_empty());
+
+    let revoked = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header("authorization", format!("Bearer {target_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn password_reset_requires_user_management_permission() {
+    let state = new_state();
+    {
+        let mut store = state.write().await;
+        store.demo_mode = false;
+        store.setup.auth_required = true;
+    }
+    let app = app(state);
+    let editor = login(app.clone(), "editor@studio.local", "demo1234").await;
+    let reset = send_auth(
+        app,
+        "POST",
+        "/api/auth/accounts/owner@studio.local/reset-password",
+        Some(&editor),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::FORBIDDEN);
 }
 
 fn seed_pick(
@@ -3480,7 +3678,7 @@ async fn registration_can_be_disabled() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Nope", "email": "nope@test.local", "password": "longenough123"
+            "name": "Nope", "username": "nope", "email": "nope@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -3499,6 +3697,7 @@ async fn registration_stops_at_account_limit() {
                 email.clone(),
                 Account {
                     name: format!("Filler {i}"),
+                    username: format!("filler{i}"),
                     email,
                     password_hash: String::new(),
                     plan: "free".into(),
@@ -3517,7 +3716,7 @@ async fn registration_stops_at_account_limit() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Over Limit", "email": "over@test.local", "password": "longenough123"
+            "name": "Over Limit", "username": "over", "email": "over@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -4180,7 +4379,7 @@ async fn client_role_gets_a_content_studio_path() {
         "POST",
         "/api/auth/accounts",
         Some(&owner),
-        serde_json::json!({ "name": "Client Cam", "email": "cam@test.local", "role": "Client" }),
+        serde_json::json!({ "name": "Client Cam", "username": "cam", "email": "cam@test.local", "role": "Client" }),
     )
     .await;
     assert_eq!(created.status(), StatusCode::OK);
@@ -4250,7 +4449,7 @@ async fn client_role_gets_a_content_studio_path() {
         "POST",
         "/api/auth/accounts",
         Some(&editor),
-        serde_json::json!({ "name": "Nope", "email": "nope@test.local", "role": "Viewer" }),
+        serde_json::json!({ "name": "Nope", "username": "nope", "email": "nope@test.local", "role": "Viewer" }),
     )
     .await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -4259,7 +4458,7 @@ async fn client_role_gets_a_content_studio_path() {
         "POST",
         "/api/auth/accounts",
         Some(&owner),
-        serde_json::json!({ "name": "Other Cam", "email": "cam@test.local", "role": "Viewer" }),
+        serde_json::json!({ "name": "Other Cam", "username": "cam", "email": "cam@test.local", "role": "Viewer" }),
     )
     .await;
     assert_eq!(dup.status(), StatusCode::CONFLICT);
@@ -4268,7 +4467,7 @@ async fn client_role_gets_a_content_studio_path() {
         "POST",
         "/api/auth/accounts",
         Some(&owner),
-        serde_json::json!({ "name": "Roleless", "email": "roleless@test.local", "role": "Ghost" }),
+        serde_json::json!({ "name": "Roleless", "username": "roleless", "email": "roleless@test.local", "role": "Ghost" }),
     )
     .await;
     assert_eq!(bad_role.status(), StatusCode::BAD_REQUEST);
@@ -4563,6 +4762,7 @@ async fn boot_migration_grants_new_permissions_to_owner() {
             "owner@example.com".into(),
             Account {
                 name: "Studio Owner".into(),
+                username: "owner-example.com".into(),
                 email: "owner@example.com".into(),
                 password_hash: hash_password("longenough123"),
                 plan: "free".into(),
@@ -4717,7 +4917,7 @@ async fn campaign_writes_need_permission_when_auth_is_on() {
         "POST",
         "/api/auth/register",
         serde_json::json!({
-            "name": "Viewer V", "email": "viewer-v@test.local", "password": "longenough123"
+            "name": "Viewer V", "username": "viewer-v", "email": "viewer-v@test.local", "password": "longenough123"
         }),
     )
     .await;
@@ -4947,6 +5147,7 @@ async fn first_workspace_bootstraps_viewer_into_workspace_owner() {
             "viewer@example.com".into(),
             Account {
                 name: "Viewer Val".into(),
+                username: "viewer-example.com".into(),
                 email: "viewer@example.com".into(),
                 password_hash: hash_password("longenough123"),
                 plan: "free".into(),
@@ -4956,6 +5157,7 @@ async fn first_workspace_bootstraps_viewer_into_workspace_owner() {
         store.setup.users.push(User {
             name: "Viewer Val".into(),
             role: "Viewer".into(),
+            username: Some("viewer-example.com".into()),
         });
         store.open_session("viewer@example.com")
     };
@@ -5277,15 +5479,19 @@ async fn workspaces_are_isolated_per_account() {
                 email.into(),
                 Account {
                     name: name.into(),
+                    username: email.replace('@', "-"),
                     email: email.into(),
                     password_hash: hash_password("longenough123"),
-                    plan: "free".into(),
+                    // Each fixture account creates its own workspace while the
+                    // shared default one also counts toward the plan limit.
+                    plan: "agency".into(),
                     last_active: None,
                 },
             );
             store.setup.users.push(User {
                 name: name.into(),
                 role: "Owner".into(),
+                username: Some(email.replace('@', "-")),
             });
         }
         (
@@ -5475,15 +5681,22 @@ async fn member_test_state() -> (content_planner_server::AppState, String, Strin
                 email.into(),
                 Account {
                     name: name.into(),
+                    username: email.replace('@', "-"),
                     email: email.into(),
                     password_hash: hash_password("longenough123"),
-                    plan: "free".into(),
+                    // The owner fixture creates a workspace and invites members.
+                    plan: if email == "owner@example.com" {
+                        "agency".into()
+                    } else {
+                        "free".into()
+                    },
                     last_active: None,
                 },
             );
             store.setup.users.push(User {
                 name: name.into(),
                 role: role.into(),
+                username: Some(email.replace('@', "-")),
             });
         }
         (
@@ -5622,9 +5835,12 @@ async fn workspace_member_management_is_owner_only() {
     .await;
     assert_eq!(added.status(), StatusCode::OK);
 
-    // Neither a fellow member nor an unrelated account may read or change the
-    // list.
-    for token in [&member_token, &other_token] {
+    // A fellow member sees the workspace and gets a clear 403. An unrelated
+    // account gets 404 so the endpoint does not leak that the workspace exists.
+    for (token, expected) in [
+        (&member_token, StatusCode::FORBIDDEN),
+        (&other_token, StatusCode::NOT_FOUND),
+    ] {
         let get_res = send_auth(
             app.clone(),
             "GET",
@@ -5633,11 +5849,13 @@ async fn workspace_member_management_is_owner_only() {
             serde_json::json!({}),
         )
         .await;
-        assert_eq!(get_res.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            body_json(get_res).await["error"],
-            "only the workspace owner can manage members"
-        );
+        assert_eq!(get_res.status(), expected);
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(
+                body_json(get_res).await["error"],
+                "only the workspace owner can manage members"
+            );
+        }
         let post_res = send_auth(
             app.clone(),
             "POST",
@@ -5646,7 +5864,7 @@ async fn workspace_member_management_is_owner_only() {
             serde_json::json!({ "email": "other@example.com" }),
         )
         .await;
-        assert_eq!(post_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post_res.status(), expected);
         let delete_res = send_auth(
             app.clone(),
             "DELETE",
@@ -5655,7 +5873,7 @@ async fn workspace_member_management_is_owner_only() {
             serde_json::json!({}),
         )
         .await;
-        assert_eq!(delete_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(delete_res.status(), expected);
     }
 
     // The list is unchanged: the member is still on it.
@@ -5672,6 +5890,72 @@ async fn workspace_member_management_is_owner_only() {
     .await;
     assert_eq!(list["members"].as_array().unwrap().len(), 1);
     assert_eq!(list["members"][0]["email"], "member@example.com");
+}
+
+#[tokio::test]
+async fn workspace_members_cannot_rename_or_delete_the_workspace() {
+    let (state, owner_token, member_token, _) = member_test_state().await;
+    {
+        let mut store = state.write().await;
+        if let Some(role) = store.setup.roles.iter_mut().find(|r| r.name == "Editor") {
+            if !role.permissions.iter().any(|p| p == "platforms.manage") {
+                role.permissions.push("platforms.manage".into());
+            }
+        }
+    }
+    let app = app(state);
+
+    let ws = create_owned_workspace(app.clone(), &owner_token, "Owner controlled").await;
+    let added = send_auth(
+        app.clone(),
+        "POST",
+        &format!("/api/workspaces/{ws}/members"),
+        Some(&owner_token),
+        serde_json::json!({ "email": "member@example.com" }),
+    )
+    .await;
+    assert_eq!(added.status(), StatusCode::OK);
+
+    // The member has `platforms.manage`, but ownership still gates rename and
+    // delete. Only the owner may change the workspace container itself.
+    let rename = send_auth(
+        app.clone(),
+        "PATCH",
+        &format!("/api/workspaces/{ws}"),
+        Some(&member_token),
+        serde_json::json!({ "name": "Member hijack" }),
+    )
+    .await;
+    assert_eq!(rename.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(rename).await["error"],
+        "only the workspace owner can rename this workspace"
+    );
+
+    let delete = send_auth(
+        app.clone(),
+        "DELETE",
+        &format!("/api/workspaces/{ws}"),
+        Some(&member_token),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(delete).await["error"],
+        "only the workspace owner can delete this workspace"
+    );
+
+    // The owner can still rename it.
+    let renamed = send_auth(
+        app,
+        "PATCH",
+        &format!("/api/workspaces/{ws}"),
+        Some(&owner_token),
+        serde_json::json!({ "name": "Owner renamed" }),
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -5980,15 +6264,18 @@ async fn tenant_test_state() -> (content_planner_server::AppState, String, Strin
                 email.into(),
                 Account {
                     name: name.into(),
+                    username: email.replace('@', "-"),
                     email: email.into(),
                     password_hash: hash_password("longenough123"),
-                    plan: "free".into(),
+                    // Each tenant fixture creates its own workspace.
+                    plan: "agency".into(),
                     last_active: None,
                 },
             );
             store.setup.users.push(User {
                 name: name.into(),
                 role: "Owner".into(),
+                username: Some(email.replace('@', "-")),
             });
         }
         (

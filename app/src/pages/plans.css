@@ -418,6 +418,38 @@
   color: var(--pp-cream);
 }
 
+.pricing-planned {
+  opacity: 0.64;
+}
+
+.pricing-planned em {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+
+.pricing-note {
+  max-width: 58ch;
+  margin: 16px 0 0;
+  color: var(--pp-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.pricing-note strong {
+  color: var(--pp-ink);
+  font-weight: 700;
+}
+
 /* ---- buttons ---- */
 .pricing-btn {
   display: inline-flex;

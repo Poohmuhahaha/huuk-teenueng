@@ -13,22 +13,26 @@ export function useWidePane(
   let observer: ResizeObserver | undefined
   let rafId: number | null = null
 
-  function sync(): void {
+  function sync(width?: number): void {
     const card = root.value?.closest<HTMLElement>('.slide-card')
     const pane = root.value?.closest<HTMLElement>('.card-scroll')
     if (!card || !pane) return
-    const isWide = card.clientWidth >= at
+    // ResizeObserver already gives us the new content-box width. Re-reading
+    // clientWidth here would force a synchronous layout on every animation
+    // frame while the deck is moving.
+    const isWide = (width ?? card.clientWidth) >= at
     if (wide.value !== isWide) {
       wide.value = isWide
       pane.classList.toggle(cls, isWide)
     }
   }
 
-  function debouncedSync(): void {
+  function debouncedSync(entries?: ResizeObserverEntry[]): void {
+    const width = entries?.[0]?.contentRect.width
     if (rafId) return
     rafId = requestAnimationFrame(() => {
       rafId = null
-      sync()
+      sync(width)
     })
   }
 

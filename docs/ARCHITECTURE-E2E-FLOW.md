@@ -478,13 +478,17 @@ flowchart TD
 
 ### 5.1 Security
 
+> **Update 2026-11-13:** G1–G5 ถูกปิดแล้วในโค้ดปัจจุบัน พร้อม regression tests
+> (`server/tests/api.rs`, `server/tests/security.rs`) และ UI pricing ไม่ขาย
+> ฟีเจอร์ `Planned` อีกต่อไป. ตารางด้านล่างเก็บไว้เป็นประวัติการตรวจรอบแรก.
+
 | # | ระดับ | ปัญหา | หลักฐาน | ผลกระทบ / แนวทางแก้ |
 |---|---|---|---|---|
-| **G1** | 🔴 | **Privilege escalation ผ่าน `register`** — permission map ใช้ display name (`email → name → directory User → Role`) แต่ register เช็คชื่อซ้ำเฉพาะ *account* ไม่เช็ค *directory user* ที่มีอยู่ ถ้าชื่อตรงกับ directory user ที่ยังไม่มี account จะ**ข้ามการสร้าง Viewer** แล้วสืบทอด role ของ user นั้น | `handlers.rs:742-793` (โค้ด `if !users.iter().any(name==...) { push Viewer }`), `handlers.rs:243-253` | เมื่อเปิด `ALLOW_REGISTRATION=1` attacker สมัครด้วยชื่อ "Owner"/"Editor" ที่มีใน directory แล้วได้สิทธิ์ทันที → **ย้าย role ไปเก็บที่ `Account` หรือบังคับ invite/claim token** |
-| **G2** | 🔴 | **`set_plan` อัปเกรดแพ็กเกจตัวเองได้ฟรี** — ใช้แค่ `require_session` ไม่มี permission/ไม่มี billing | `handlers.rs:866-884` | ผู้ใช้ตั้ง `business` ได้เอง → ต้องตรวจ payment/role |
-| **G3** | 🟠 | **Workspace isolation ไม่ครบ** — `posts/ideas/hashtags/metrics/txns/content/campaigns` เป็น global `Store` vector; read middleware เช็คแค่ "มี session" | `store.rs:83-97`, `lib.rs:360-374` | ผู้ใช้ที่ล็อกอินอ่าน/แก้ข้อมูล planner/CMS/finance ของ workspace อื่นได้ → scope ทุก query ด้วย workspace หรือยอมรับ single-tenant และเขียนเอกสาร |
-| **G4** | 🟠 | **Member แก้/ลบ workspace ได้** — `rename`/`remove` ใช้ `visible_to` (member = true) แทน `ensure_owner` | `workspaces.rs:89, 108`, `model.rs:547-552` | member ที่มี `platforms.manage` ลบ workspace เจ้าของ → ใช้ owner-only |
-| **G5** | 🟠 | **OAuth pick ข้าม workspace** — `pending_pick` เช็คแค่ `has_read_access`, `callback`/`choose` resolve workspace ด้วย `account=None` | `oauth.rs:510-529, 570` | ใครมี `platforms.manage` + รู้ pick id ผูก connection ข้าม workspace → bind pick กับ caller/workspace |
+| **G1** | ✅ | **Privilege escalation ผ่าน `register`** — แก้แล้ว: register/profile rename ปฏิเสธชื่อที่ชนกับ staff directory และไม่ inherit role จากชื่อ | `handlers.rs` (`register`, `update_profile`), `server/tests/api.rs` | ปิดช่อง escalation; ผู้ใช้ใหม่ได้ Viewer และต้องถูกเพิ่มเข้า workspace โดย owner |
+| **G2** | ✅ | **`set_plan` อัปเกรดแพ็กเกจตัวเองได้ฟรี** — แก้แล้ว: paid plan ต้องมี `users.manage`; frontend แสดง contact sales | `handlers.rs` (`set_plan`), `app/src/pages/PlansPage.vue`, `PackageModal.vue` | ผู้ใช้ทั่วไปตั้ง paid plan เองไม่ได้; ยังไม่มี billing จึงเป็น manual operator action |
+| **G3** | ✅ | **Workspace isolation ไม่ครบ** — แก้แล้ว: entities มี per-workspace maps และทุก handler ใช้ `active_workspace_id` + scope filter | `store.rs`, `handlers.rs`, tenant tests | posts/ideas/hashtags/metrics/txns/content/campaigns แยกตาม workspace แล้ว |
+| **G4** | ✅ | **Member แก้/ลบ workspace ได้** — แก้แล้ว: `rename`/`remove` เรียก `ensure_owner_action` | `workspaces.rs`, `server/tests/api.rs` | แม้ member มี `platforms.manage` ก็ rename/delete workspace เจ้าของไม่ได้ |
+| **G5** | ✅ | **OAuth pick ข้าม workspace** — แก้แล้ว: `pending_pick`/`choose_page` ผูกกับ `entry.workspace_id` และตรวจ `visible_to(caller)` | `oauth.rs`, unit tests in `server/src/oauth.rs` | pick จาก workspace อื่นอ่าน/เลือกไม่ได้ |
 | **G6** | 🟠 | **Token รั่วใน log / URL** — body จาก token endpoint ถูกใส่ error string → `tracing::warn` + redirect `reason=` | `oauth.rs:793, 887 → 452, 459` | token endpoint อาจคืน refresh token ใน body → scrub response body |
 | **G7** | 🟠 | **Rate limit ล็อกอินแข่งกัน + per-email** — เช็คใต้ read lock แล้วปล่อยก่อน verify Argon2/บันทึก failure; `register`/`create_account` ไม่มี throttle | `handlers.rs:810-835` | brute force ขนาน, lockout DoS ต่อ victim, Argon2 CPU DoS → atomic + IP/global limit |
 | **G8** | 🟠 | **Post lock หลอกได้ใน demo** — actor มาจาก body `user` | `handlers.rs:1135, 1163-1164, 1187, 1219` | demo เท่านั้น แต่ lock ไม่น่าเชื่อถือเมื่อ auth off |

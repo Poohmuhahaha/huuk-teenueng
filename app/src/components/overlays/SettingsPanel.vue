@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import {
   useSetup, useSaveSetup, useAddOption, useAddUser, useRemoveUser,
   useAddRole, useRemoveRole, usePermission, useAccounts, useDeleteAccount,
-  useCreateAccount,
+  useCreateAccount, useResetAccountPassword,
 } from '@/core/queries'
 import { currentUser } from '@/core/auth'
 import { t } from '@/core/i18n'
@@ -23,6 +23,7 @@ const addRole = useAddRole()
 const removeRole = useRemoveRole()
 const accountsQ = useAccounts()
 const removeAccount = useDeleteAccount()
+const resetAccountPw = useResetAccountPassword()
 const { can, authRequired } = usePermission()
 
 const canSetup = computed(() => can('setup.write'))
@@ -238,7 +239,7 @@ async function removeRl(name: string): Promise<void> {
 }
 
 async function removeAcc(account: { name: string; email: string }): Promise<void> {
-  if (!canManage.value || account.name === currentUser.value?.name) return
+  if (!canManage.value || account.email === currentUser.value?.email) return
   try {
     await removeAccount.mutateAsync(account.email)
   } catch {
@@ -246,9 +247,24 @@ async function removeAcc(account: { name: string; email: string }): Promise<void
   }
 }
 
+async function resetAcc(account: { name: string; email: string }): Promise<void> {
+  if (!canManage.value || account.email === currentUser.value?.email) return
+  accError.value = ''
+  tempPassword.value = ''
+  copiedTemp.value = false
+  try {
+    const result = await resetAccountPw.mutateAsync(account.email)
+    tempPassword.value = result.temporaryPassword
+    document.getElementById('acc-pass')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  } catch (e) {
+    accError.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
 // ---- client onboarding (admin creates the account) ----
 const createAccount = useCreateAccount()
 const accName = ref('')
+const accUsername = ref('')
 const accEmail = ref('')
 const accRole = ref('')
 const accPassword = ref('')
@@ -280,12 +296,14 @@ async function addAccount(): Promise<void> {
   try {
     const result = await createAccount.mutateAsync({
       name,
+      username: accUsername.value.trim() || undefined,
       email,
       role: accRole.value,
       password: accPassword.value || undefined,
     })
     tempPassword.value = result.temporaryPassword ?? ''
     accName.value = ''
+    accUsername.value = ''
     accEmail.value = ''
     accPassword.value = ''
   } catch (e) {
@@ -382,16 +400,17 @@ const setupError = computed(() => {
         </h2>
       </div>
       <div class="settings-list-container">
-        <div v-for="u in setup.users" :key="u.name" class="settings-list-row">
+        <div v-for="u in setup.users" :key="u.username ?? u.name" class="settings-list-row">
           <div class="settings-user-info">
             <span class="settings-item-name">{{ u.name }}</span>
+            <span v-if="u.username" class="settings-item-sub">@{{ u.username }}</span>
             <span class="settings-role-badge">· {{ u.role }}</span>
           </div>
-          <button class="settings-del-btn" :class="{ confirming: confirmId === `user:${u.name}` }"
+          <button class="settings-del-btn" :class="{ confirming: confirmId === `user:${u.username ?? u.name}` }"
             :disabled="setup.users.length <= 1 || !canManage || removeUser.isPending.value"
-            :title="canManage ? 'Remove user' : t('auth.noPerm')" :aria-label="`Remove user ${u.name}`"
-            @click="confirmRemove(`user:${u.name}`, () => removeUsr(u.name))">
-            {{ confirmId === `user:${u.name}` ? 'Confirm?' : '×' }}
+            :title="canManage ? 'Remove user' : t('auth.noPerm')" :aria-label="`Remove user ${u.username ?? u.name}`"
+            @click="confirmRemove(`user:${u.username ?? u.name}`, () => removeUsr(u.username ?? u.name))">
+            {{ confirmId === `user:${u.username ?? u.name}` ? 'Confirm?' : '×' }}
           </button>
         </div>
         <div class="settings-add-row">
@@ -423,18 +442,24 @@ const setupError = computed(() => {
           <div v-for="a in accountsQ.data.value ?? []" :key="a.email" class="settings-list-row">
             <div class="settings-account-info">
               <span class="settings-item-name">{{ a.name }}</span>
-              <span class="settings-item-sub">· {{ a.email }}</span>
+              <span class="settings-item-sub">@{{ a.username }} · {{ a.email }}</span>
               <span class="settings-session-chip">{{ a.sessions }} {{ t('setup.sessions') }}</span>
             </div>
+            <button class="btn w-auto text-xs px-2 py-1"
+              :disabled="!canManage || a.email === currentUser?.email || resetAccountPw.isPending.value"
+              :title="a.email === currentUser?.email ? 'Use the change-password form for your own account' : t('setup.resetPassword')"
+              @click="resetAcc(a)">
+              {{ t('setup.resetPassword') }}
+            </button>
             <button class="settings-del-btn" :class="{ confirming: confirmId === `account:${a.email}` }"
-              :disabled="!canManage || a.name === currentUser?.name || removeAccount.isPending.value"
-              :title="a.name === currentUser?.name ? 'You cannot delete your own account' : t('setup.removeAccount')"
+              :disabled="!canManage || a.email === currentUser?.email || removeAccount.isPending.value"
+              :title="a.email === currentUser?.email ? 'You cannot delete your own account' : t('setup.removeAccount')"
               :aria-label="`Remove account ${a.email}`" @click="confirmRemove(`account:${a.email}`, () => removeAcc(a))">
               {{ confirmId === `account:${a.email}` ? 'Confirm?' : '×' }}
             </button>
           </div>
-          <p v-if="accountsQ.error.value || removeAccount.error.value" class="autherr" role="alert" style="margin: 8px 14px;">
-            {{ (accountsQ.error.value ?? removeAccount.error.value)?.message }}
+          <p v-if="accountsQ.error.value || removeAccount.error.value || resetAccountPw.error.value || accError" class="autherr" role="alert" style="margin: 8px 14px;">
+            {{ (accountsQ.error.value ?? removeAccount.error.value ?? resetAccountPw.error.value)?.message ?? accError }}
           </p>
         </div>
 
@@ -447,6 +472,11 @@ const setupError = computed(() => {
             <div>
               <label class="lbl" for="acc-name">{{ t('setup.accountName') }}</label>
               <input id="acc-name" class="field" v-model="accName" />
+            </div>
+            <div>
+              <label class="lbl" for="acc-username">{{ t('auth.username') }}</label>
+              <input id="acc-username" class="field" v-model="accUsername" autocomplete="off"
+                :placeholder="t('setup.accountUsernameHint')" />
             </div>
             <div>
               <label class="lbl" for="acc-email">{{ t('setup.accountEmail') }}</label>

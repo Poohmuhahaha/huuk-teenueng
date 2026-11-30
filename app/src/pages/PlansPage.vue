@@ -24,6 +24,8 @@ interface Plan {
   price: string
   period: string
   features: string[]
+  /** Roadmap items: shown honestly, never sold as part of the current plan. */
+  planned?: string[]
   popular?: boolean
 }
 
@@ -34,7 +36,7 @@ const freePlan: Plan = {
   price: '฿0',
   period: 'forever',
   features: [
-    '1 user · 1 workspace',
+    '1 workspace / 1 user',
     '12-month content calendar',
     'Content Studio & Markdown editor',
     'Brand identity kit',
@@ -49,6 +51,7 @@ const paidPlans: Plan[] = [
     price: '฿390',
     period: '/ month',
     features: [
+      '1 workspace / 1 user',
       'Unlimited content calendar',
       'Content Studio & export',
       'Idea backlog & tags',
@@ -62,10 +65,12 @@ const paidPlans: Plan[] = [
     price: '฿1,290',
     period: '/ month',
     features: [
-      'Up to 5 seats with RBAC',
+      'Up to 5 workspaces & 5 members',
+      'Workspace members with role-based access',
       'Campaigns & expense tracking',
-      'Views & follower dashboard',
-      'Social OAuth connections',
+      'Meta live mirror & ads dashboard',
+      'YouTube/TikTok sync (beta)',
+      'Scheduled publishing & CMS revisions',
     ],
   },
   {
@@ -76,7 +81,16 @@ const paidPlans: Plan[] = [
     period: '/ month',
     popular: true,
     features: [
-      'Guest magic-link review',
+      'Up to 20 workspaces & 20 members',
+      'Shared client workspaces',
+      'Role-based access & account management',
+      'Meta Ads management',
+      'Facebook Page publishing',
+      'Guest review links & approvals',
+      'Guided pilot onboarding',
+    ],
+    planned: [
+      'Instagram/TikTok/YouTube publishing',
       'Frame-accurate video proofing',
       'Visual diff slider',
       'White-label PDF reports',
@@ -89,10 +103,15 @@ const paidPlans: Plan[] = [
     price: '฿8,900',
     period: '/ month',
     features: [
-      'Unlimited workspaces & brands',
+      'Up to 50 workspaces & 50 members',
+      'Workspace members & role matrix',
+      'Cloudflare R2 media storage',
+      'Guided migration & support',
+    ],
+    planned: [
       'Custom review domain',
-      'Dedicated S3 storage & priority transcode',
-      '24/7 support team',
+      'Priority video transcode',
+      '24/7 dedicated support',
     ],
   },
 ]
@@ -176,6 +195,10 @@ async function selectTier(planId: string): Promise<void> {
             <span>{{ t('plans.builtFor') }}</span>
             <span>{{ t('plans.pricesInThb') }}</span>
           </div>
+          <p class="pricing-note">
+            Pilot pricing. Paid plans are activated manually by our team. Features marked
+            <strong>Planned</strong> are on the roadmap and are not included in the current package.
+          </p>
         </header>
 
         <section class="pricing-free" :class="{ current: currentPlan === 'free' }" aria-labelledby="plan-free">
@@ -217,6 +240,10 @@ async function selectTier(planId: string): Promise<void> {
             <ul class="pricing-features">
               <li v-for="f in plan.features" :key="f">
                 <span class="pricing-check" aria-hidden="true">✓</span>{{ f }}
+              </li>
+              <li v-for="f in plan.planned ?? []" :key="f" class="pricing-planned">
+                <span class="pricing-check" aria-hidden="true">◷</span>
+                <span>{{ f }} <em>Planned</em></span>
               </li>
             </ul>
             <button type="button" class="pricing-btn"

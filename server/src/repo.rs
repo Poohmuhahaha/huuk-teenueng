@@ -274,10 +274,11 @@ async fn sync_accounts(
         };
         sqlx::query(
             r#"
-            INSERT INTO users (email, name, role, plan, status, pw_hash, last_active, payload, updated_at)
-            VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, NOW())
+            INSERT INTO users (email, username, name, role, plan, status, pw_hash, last_active, payload, updated_at)
+            VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, NOW())
             ON CONFLICT (email) DO UPDATE
-            SET name = EXCLUDED.name,
+            SET username = EXCLUDED.username,
+                name = EXCLUDED.name,
                 role = EXCLUDED.role,
                 plan = EXCLUDED.plan,
                 pw_hash = EXCLUDED.pw_hash,
@@ -287,9 +288,11 @@ async fn sync_accounts(
             WHERE users.payload IS DISTINCT FROM EXCLUDED.payload
                OR users.role IS DISTINCT FROM EXCLUDED.role
                OR users.pw_hash IS DISTINCT FROM EXCLUDED.pw_hash
+               OR users.username IS DISTINCT FROM EXCLUDED.username
             "#,
         )
         .bind(&email)
+        .bind(s(account, "username"))
         .bind(s(account, "name"))
         .bind(role)
         .bind(s(account, "plan"))

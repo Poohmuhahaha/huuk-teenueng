@@ -49,6 +49,7 @@ export interface OauthPending {
 
 export interface AccountInfo {
   name: string
+  username: string
   email: string
   sessions: number
 }
@@ -73,6 +74,98 @@ export interface ContentDraft {
   seoTitle?: string
   seoDescription?: string
   author?: string
+}
+
+export type ReviewDecision = 'approved' | 'changes_requested'
+
+/** A visitor comment left on a shared review link. */
+export interface ReviewComment {
+  id: string
+  authorName: string
+  body: string
+  createdAt: string
+}
+
+export interface ReviewLinkCreateOptions {
+  /** Default 72 hours; capped at 720 hours (30 days). */
+  expiresHours?: number
+  allowDownload?: boolean
+}
+
+/** Returned only when a link is created — `token` is never listed again. */
+export interface ReviewLinkCreated {
+  id: string
+  token: string
+  url: string
+  createdAt: string
+  expiresAt: string
+  allowDownload: boolean
+}
+
+export interface ReviewLinkSummary {
+  id: string
+  createdAt: string
+  expiresAt: string
+  revoked: boolean
+  allowDownload: boolean
+  commentCount: number
+  decision: ReviewDecision | null
+}
+
+export interface ReviewContent {
+  id: string
+  title: string
+  excerpt: string
+  body: string
+  kind: ContentKind
+  heroImageUrl: string
+  version: number
+  updatedAt: string
+  author: string
+}
+
+export interface PublicReview {
+  content: ReviewContent
+  workspaceName: string
+  expiresAt: string
+  allowDownload: boolean
+  decision: ReviewDecision | null
+  decisionNote: string
+  decidedAt: string | null
+  comments: ReviewComment[]
+}
+
+export interface ReviewCommentInput {
+  authorName: string
+  body: string
+}
+
+export interface ReviewCommentResult {
+  comment: ReviewComment
+}
+
+export interface ReviewDecisionInput {
+  decision: ReviewDecision
+  note?: string
+}
+
+export interface ReviewDecisionResult {
+  decision: ReviewDecision
+  decisionNote: string
+  decidedAt: string
+}
+
+export interface SocialPublishInput {
+  platform?: 'facebook'
+  message?: string
+  link?: string
+}
+
+export interface SocialPublishResult {
+  platform: string
+  externalId: string
+  url: string
+  publishedAt: string
 }
 
 /** Editable fields + the concurrency version for a content update. */
@@ -101,7 +194,7 @@ export interface Api {
   addRole(name: string, permissions?: string[]): Promise<SetupConfig>
   removeRole(name: string): Promise<SetupConfig>
 
-  register(v: { name: string; email: string; password: string }): Promise<AuthResult>
+  register(v: { name: string; username: string; email: string; password: string }): Promise<AuthResult>
   login(email: string, password: string): Promise<AuthResult>
   changePassword(oldPassword: string, newPassword: string): Promise<{ ok: boolean }>
   updateProfile(name: string): Promise<{ user: User }>
@@ -110,6 +203,7 @@ export interface Api {
   logout(token?: string): Promise<{ ok: boolean }>
   listAccounts(): Promise<AccountInfo[]>
   deleteAccount(email: string): Promise<{ ok: boolean }>
+  resetAccountPassword(email: string): Promise<{ ok: boolean; temporaryPassword: string }>
   logoutAll(token?: string): Promise<{ ok: boolean }>
 
   lockPost(id: string, user: string): Promise<Post>
@@ -190,7 +284,7 @@ export interface Api {
   disconnectPlatform(id: PlatformId): Promise<PlatformConnection>
   syncPlatform(id: PlatformId): Promise<PlatformConnection>
 
-  createAccount(v: { name: string; email: string; role: string; password?: string }): Promise<CreatedAccount>
+  createAccount(v: { name: string; username?: string; email: string; role: string; password?: string }): Promise<CreatedAccount>
 
   listContent(params?: { status?: string; q?: string }): Promise<ContentSummary[]>
   getContent(id: string): Promise<Content>
@@ -206,4 +300,12 @@ export interface Api {
   restoreContentRevision(id: string, revision: number, version: number): Promise<Content>
   listPublicContent(): Promise<ContentSummary[]>
   getPublicContent(slug: string): Promise<PublicContent>
+
+  publishContentSocial(contentId: string, input: SocialPublishInput): Promise<SocialPublishResult>
+  createReviewLink(contentId: string, opts?: ReviewLinkCreateOptions): Promise<ReviewLinkCreated>
+  listReviewLinks(contentId: string): Promise<ReviewLinkSummary[]>
+  revokeReviewLink(id: string): Promise<{ ok: boolean }>
+  getPublicReview(token: string): Promise<PublicReview>
+  addReviewComment(token: string, input: ReviewCommentInput): Promise<ReviewCommentResult>
+  submitReviewDecision(token: string, input: ReviewDecisionInput): Promise<ReviewDecisionResult>
 }

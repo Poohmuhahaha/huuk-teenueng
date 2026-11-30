@@ -6,7 +6,7 @@ import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import router from '@/app/router'
 import RegisterPage from '@/pages/RegisterPage.vue'
 import PlansPage from '@/pages/PlansPage.vue'
-import { currentUser, logout, register } from '@/core/auth'
+import { currentUser, login, logout, register } from '@/core/auth'
 import * as api from '@/mock/api'
 
 function mountPage(component: unknown) {
@@ -18,7 +18,7 @@ function mountPage(component: unknown) {
 
 afterEach(async () => {
   await logout().catch(() => undefined)
-  await api.saveSetup({ allowRegistration: true }).catch(() => undefined)
+  await api.saveSetup({ allowRegistration: true, authRequired: false }).catch(() => undefined)
 })
 
 describe('register page', () => {
@@ -29,8 +29,10 @@ describe('register page', () => {
     await vi.waitFor(() => expect(w.find('#reg-name').exists()).toBe(true), { timeout: 5000 })
 
     await w.find('#reg-name').setValue('New Saas User')
+    await w.find('#reg-username').setValue('newsaas')
     await w.find('#reg-email').setValue('saas@test.local')
     await w.find('#reg-password').setValue('longpassword12')
+    await w.find('#reg-confirm-password').setValue('longpassword12')
     await w.find('form').trigger('submit')
 
     await vi.waitFor(() => expect(currentUser.value?.name).toBe('New Saas User'), { timeout: 5000 })
@@ -50,7 +52,7 @@ describe('register page', () => {
 
 describe('plans page', () => {
   it('continues with the free package into the workspace', async () => {
-    await register({ name: 'Plan Picker', email: 'picker@test.local', password: 'longpassword12' })
+    await register({ name: 'Plan Picker', username: 'planpicker', email: 'picker@test.local', password: 'longpassword12' })
     await router.push('/plans')
     await router.isReady()
     const w = mountPage(PlansPage)
@@ -61,6 +63,33 @@ describe('plans page', () => {
     expect(router.currentRoute.value.query.tab).toBe('brand')
     expect(router.currentRoute.value.query.onboarding).toBe('1')
     expect(currentUser.value?.plan).toBe('free')
+    w.unmount()
+  })
+
+  it('does not let a non-admin self-upgrade to a paid package', async () => {
+    await api.saveSetup({ authRequired: true })
+    await login('editor@studio.local', 'demo1234')
+    await router.push('/plans')
+    await router.isReady()
+    const w = mountPage(PlansPage)
+
+    await vi.waitFor(() => {
+      expect(w.find('[data-testid="plan-growth-cta"]').text()).toBe('Contact sales')
+    }, { timeout: 5000 })
+    await w.find('[data-testid="plan-growth-cta"]').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('Paid plans are arranged with our team')
+    expect(currentUser.value?.plan).toBe('free')
+    w.unmount()
+  })
+
+  it('marks roadmap features as planned instead of selling them today', async () => {
+    const w = mountPage(PlansPage)
+    await vi.waitFor(() => {
+      expect(w.text()).toContain('Frame-accurate video proofing')
+    }, { timeout: 5000 })
+    expect(w.text()).toContain('Planned')
+    expect(w.text()).toContain('not included in the current package')
     w.unmount()
   })
 

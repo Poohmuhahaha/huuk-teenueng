@@ -20,6 +20,9 @@ const password = ref('')
 const remember = ref(false)
 const busy = ref(false)
 const error = ref('')
+const identifierError = ref('')
+const passwordError = ref('')
+const forgotOpen = ref(false)
 const form = ref<HTMLFormElement | null>(null)
 const mobileSheetOpen = ref(false)
 const dragY = ref(0)
@@ -106,6 +109,9 @@ onMounted(() => {
 async function submit(): Promise<void> {
   if (busy.value) return
   error.value = ''
+  identifierError.value = email.value.trim() ? '' : t('auth.identifierRequired')
+  passwordError.value = password.value ? '' : t('auth.passwordRequired')
+  if (identifierError.value || passwordError.value) return
   busy.value = true
   try {
     try {
@@ -182,12 +188,22 @@ async function submit(): Promise<void> {
         <h1>{{ t('auth.login') }}</h1>
         <p class="lp-sub">{{ t('auth.loginSubtitle') }}</p>
         <p v-if="oauthError" class="autherr" role="alert">{{ oauthError }}</p>
-        <form ref="form" @submit.prevent="submit">
-          <label class="lbl" for="lp-email">{{ t('auth.email') }}</label>
-          <input id="lp-email" v-model="email" class="field" type="email" autocomplete="email" required />
+        <form ref="form" novalidate @submit.prevent="submit">
+          <label class="lbl" for="lp-email">{{ t('auth.loginIdentifier') }}</label>
+          <input id="lp-email" v-model="email" class="field" type="text" autocomplete="username"
+            :aria-invalid="identifierError ? 'true' : undefined"
+            :aria-describedby="identifierError ? 'lp-identifier-error' : undefined" />
+          <p v-if="identifierError" id="lp-identifier-error" class="mt-1 text-xs font-bold text-danger" role="alert">
+            {{ identifierError }}
+          </p>
           <label class="lbl" for="lp-password">{{ t('auth.password') }}</label>
           <input id="lp-password" v-model="password" class="field" type="password"
-            autocomplete="current-password" required />
+            autocomplete="current-password"
+            :aria-invalid="passwordError ? 'true' : undefined"
+            :aria-describedby="passwordError ? 'lp-password-error' : undefined" />
+          <p v-if="passwordError" id="lp-password-error" class="mt-1 text-xs font-bold text-danger" role="alert">
+            {{ passwordError }}
+          </p>
           <label class="lp-remember" for="lp-remember">
             <input id="lp-remember" v-model="remember" type="checkbox" />
             <span>{{ t('auth.remember') }}</span>
@@ -196,6 +212,12 @@ async function submit(): Promise<void> {
           <button type="submit" class="btn btn-primary lp-submit" :disabled="busy">
             {{ busy ? t('common.loading') : t('auth.login') }}
           </button>
+          <button type="button" class="lp-link mt-3 mx-auto" @click="forgotOpen = !forgotOpen">
+            {{ t('auth.forgotPassword') }}
+          </button>
+          <p v-if="forgotOpen" class="lp-field-hint" role="status">
+            {{ t('auth.forgotPasswordHelp') }}
+          </p>
         </form>
         <OAuthButtons />
         <p v-if="canRegister" class="lp-foot">

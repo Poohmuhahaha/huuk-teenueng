@@ -4,6 +4,7 @@
 //! in-memory store plus optional JSON snapshots. Swap `store::Store` for a
 //! database repository later; the handlers and the HTTP contract stay the same.
 pub mod ads;
+pub mod billing;
 pub mod db;
 pub mod error;
 pub mod handlers;
@@ -12,7 +13,9 @@ pub mod model;
 pub mod oauth;
 pub mod realtime;
 pub mod repo;
+pub mod review;
 pub mod secrets;
+pub mod social;
 pub mod storage;
 pub mod store;
 pub mod workspaces;
@@ -239,6 +242,10 @@ pub fn app_with_static(state: AppState, static_dir: Option<PathBuf>) -> Router {
             delete(handlers::delete_account),
         )
         .route(
+            "/api/auth/accounts/{email}/reset-password",
+            post(handlers::reset_account_password),
+        )
+        .route(
             "/api/content",
             get(handlers::list_content).post(handlers::create_content),
         )
@@ -272,6 +279,24 @@ pub fn app_with_static(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route(
             "/api/content/{id}/revisions/{revision}/restore",
             post(handlers::restore_content_revision),
+        )
+        .route(
+            "/api/content/{id}/review-links",
+            get(review::list_review_links).post(review::create_review_link),
+        )
+        .route(
+            "/api/content/{id}/social-publish",
+            post(handlers::publish_content_social),
+        )
+        .route("/api/review-links/{id}", delete(review::revoke_review_link))
+        .route("/api/public/reviews", get(review::get_public_review))
+        .route(
+            "/api/public/reviews/comments",
+            post(review::add_public_review_comment),
+        )
+        .route(
+            "/api/public/reviews/decision",
+            post(review::submit_public_review_decision),
         )
         .route("/api/public/content", get(handlers::list_public_content))
         .route(
@@ -569,6 +594,7 @@ fn is_public_read(path: &str) -> bool {
     path == "/api/health"
         || path == "/api/ready"
         || path == "/api/setup"
+        || path.starts_with("/api/public/reviews/")
         || path.starts_with("/api/public/")
         || path.starts_with("/api/oauth/")
         || path.starts_with("/api/auth/oauth/")

@@ -9,8 +9,10 @@ const emit = defineEmits<{ close: []; success: [mode: 'login' | 'register'] }>()
 
 const mode = ref<'login' | 'register'>('login')
 const name = ref('')
+const username = ref('')
 const email = ref('')
 const password = ref('')
+const confirmPassword = ref('')
 const busy = ref(false)
 const error = ref('')
 const firstField = ref<HTMLInputElement | null>(null)
@@ -23,8 +25,10 @@ watch(
     error.value = ''
     // Never keep another user's name/email in the form.
     name.value = ''
+    username.value = ''
     email.value = ''
     password.value = ''
+    confirmPassword.value = ''
     await nextTick()
     firstField.value?.focus()
   },
@@ -44,12 +48,21 @@ function toggleMode(): void {
 
 async function submit(): Promise<void> {
   if (busy.value) return
+  if (mode.value === 'register' && password.value !== confirmPassword.value) {
+    error.value = t('auth.passwordMismatch')
+    return
+  }
   busy.value = true
   error.value = ''
   const m = mode.value
   try {
     if (m === 'login') await login(email.value, password.value)
-    else await register({ name: name.value, email: email.value, password: password.value })
+    else await register({
+      name: name.value,
+      username: username.value,
+      email: email.value,
+      password: password.value,
+    })
     emit('success', m)
     emit('close')
   } catch (e) {
@@ -74,14 +87,22 @@ async function submit(): Promise<void> {
           <template v-if="mode === 'register'">
             <label class="lbl" for="auth-name">{{ t('auth.name') }}</label>
             <input id="auth-name" ref="firstField" v-model="name" class="field" type="text" autocomplete="name" required />
+            <label class="lbl" for="auth-username">{{ t('auth.username') }}</label>
+            <input id="auth-username" v-model="username" class="field" type="text" autocomplete="username"
+              required minlength="3" maxlength="30" pattern="[A-Za-z0-9._\-]+" :title="t('auth.usernameHint')" />
           </template>
-          <label class="lbl" for="auth-email">{{ t('auth.email') }}</label>
-          <input v-if="mode === 'login'" id="auth-email" ref="firstField" v-model="email" class="field" type="email"
-            autocomplete="email" required />
+          <label class="lbl" for="auth-email">{{ mode === 'login' ? t('auth.loginIdentifier') : t('auth.email') }}</label>
+          <input v-if="mode === 'login'" id="auth-email" ref="firstField" v-model="email" class="field" type="text"
+            autocomplete="username" required />
           <input v-else id="auth-email" v-model="email" class="field" type="email" autocomplete="email" required />
           <label class="lbl" for="auth-password">{{ t('auth.password') }}</label>
           <input id="auth-password" v-model="password" class="field" type="password" required minlength="8"
             :autocomplete="mode === 'login' ? 'current-password' : 'new-password'" />
+          <template v-if="mode === 'register'">
+            <label class="lbl" for="auth-confirm-password">{{ t('auth.confirmPassword') }}</label>
+            <input id="auth-confirm-password" v-model="confirmPassword" class="field" type="password"
+              required minlength="8" autocomplete="new-password" />
+          </template>
           <p v-if="error" class="mt-2 text-sm font-bold text-danger" role="alert">{{ error }}</p>
           <button type="button" class="inline-block mt-2 p-0 border-0 bg-transparent text-sm underline cursor-pointer text-ink hover:text-muted text-left" @click="toggleMode">
             {{ mode === 'login' ? t('auth.noAccount') : t('auth.haveAccount') }}

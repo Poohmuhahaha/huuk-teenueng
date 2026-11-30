@@ -9,7 +9,6 @@ import { currentRole, currentUser } from '@/core/auth'
 import { t } from '@/core/i18n'
 import { PLATFORM_META } from '@/core/platforms'
 import type { PlatformId } from '@/core/platforms'
-import LoginModal from '@/components/overlays/LoginModal.vue'
 import Drawer from '@/components/overlays/Drawer.vue'
 import WorkspaceSwitcher from '@/components/settings/WorkspaceSwitcher.vue'
 import SettingsPanel from '@/components/overlays/SettingsPanel.vue'
@@ -108,24 +107,16 @@ watch(
 )
 onBeforeUnmount(() => window.clearTimeout(noticeTimer))
 
-const authOpen = ref(false)
-const authMode = ref<'login' | 'register'>('login')
-
 const avatarLetter = computed(() =>
   currentUser.value ? currentUser.value.name.slice(0, 1).toUpperCase() : 'O',
 )
-
-function openLogin(mode: 'login' | 'register'): void {
-  authMode.value = mode
-  authOpen.value = true
-}
 
 const workspaceOpen = ref(false)
 
 function toggleWorkspace(): void {
   navOpen.value = false
   if (!currentUser.value) {
-    openLogin('login')
+    void router.push('/login')
     return
   }
   workspaceOpen.value = !workspaceOpen.value
@@ -148,18 +139,6 @@ function onKeydown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && workspaceOpen.value) {
     workspaceOpen.value = false
   }
-}
-
-function onAuthSuccess(mode: 'login' | 'register'): void {
-  authOpen.value = false
-  // Client accounts land in their content studio, not the internal planner.
-  if (currentRole.value === 'Client') {
-    void router.push('/content')
-    return
-  }
-  if (mode !== 'register') return
-  showNotice(t('profile.welcome'))
-  workspaceOpen.value = true
 }
 
 // Client accounts belong in the studio: steer them away from planner pages.
@@ -254,10 +233,6 @@ watch(
         <div class="topbar-month">
           <MonthToggle v-model="activeMonth" v-model:year="activeYear" />
         </div>
-        <template v-if="!currentUser">
-          <button class="btn btn-primary" @click="openLogin('register')">{{ t('auth.signup') }}</button>
-          <button class="btn" @click="openLogin('login')">{{ t('auth.login') }}</button>
-        </template>
         <div class="avatar-wrap">
           <button class="avatar" :title="t('profile.settings')" :aria-label="t('profile.settings')"
             :aria-expanded="workspaceOpen ? 'true' : 'false'"
@@ -312,6 +287,5 @@ watch(
     <main class="main">
       <div class="shellgrid"><slot /></div>
     </main>
-    <LoginModal :open="authOpen" :initial-mode="authMode" @close="authOpen = false" @success="onAuthSuccess" />
   </div>
 </template>

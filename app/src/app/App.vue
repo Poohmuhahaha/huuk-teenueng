@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppShell from '@/components/layout/AppShell.vue'
 import ErrorBoundary from '@/components/ui/ErrorBoundary.vue'
@@ -14,7 +14,7 @@ import { t } from '@/core/i18n'
 
 const route = useRoute()
 const router = useRouter()
-const { authRequired, isLoggedIn } = usePermission()
+const { isLoggedIn } = usePermission()
 const { data: setup, isPending: setupPending, refetch: refetchSetup } = useSetup()
 const restored = ref(false)
 
@@ -59,30 +59,16 @@ onMounted(async () => {
   if (setup.value === undefined) void refetchSetup()
 })
 
-const slowBoot = ref(false)
-const slowWorkspace = ref(false)
-let bootTimer: number | undefined
-let workspaceTimer: number | undefined
-
-onMounted(() => {
-  bootTimer = window.setTimeout(() => { slowBoot.value = true }, 6_000)
-})
-onBeforeUnmount(() => {
-  window.clearTimeout(bootTimer)
-  window.clearTimeout(workspaceTimer)
-})
-
-function reloadPage(): void {
-  window.location.reload()
-}
 
 const ready = computed(() => restored.value && !setupPending.value)
-const showLogin = computed(() => ready.value && authRequired.value && !isLoggedIn.value)
+// The planner is a signed-in product: every non-public route redirects to
+// /login until a session exists (the API still enforces its own auth).
+const showLogin = computed(() => ready.value && !isLoggedIn.value)
 watch(
   () => showLogin.value && !route.meta.public && route.path !== '/login',
   (shouldRedirect) => {
     if (!shouldRedirect) return
-    rememberLoginRedirect(route.path)
+    rememberLoginRedirect(route.fullPath)
     void router.replace('/login')
   },
   { immediate: true },
@@ -103,13 +89,6 @@ const workspaceGateError = computed(
     workspacesError.value &&
     !workspacesFetching.value,
 )
-watch(workspaceGatePending, (pending) => {
-  window.clearTimeout(workspaceTimer)
-  slowWorkspace.value = false
-  if (pending) {
-    workspaceTimer = window.setTimeout(() => { slowWorkspace.value = true }, 6_000)
-  }
-})
 const showWorkspaceSetup = computed(
   () =>
     ready.value &&
@@ -125,26 +104,11 @@ const showWorkspaceSetup = computed(
   <RouterView v-if="route.meta.public" />
   <!-- Production gate: nothing to do before signing in. -->
   <LoginPage v-else-if="showLogin" />
-  <!-- Boot: a branded loading stage instead of a blank white page. -->
-  <div v-else-if="!ready || workspaceGatePending" class="huuk-boot">
-    <span class="huuk-boot-ambient" aria-hidden="true"></span>
-    <div class="huuk-boot-stage">
-      <div class="huuk-boot-mark" aria-hidden="true">
-        <span class="huuk-boot-orbit"></span>
-        <span class="huuk-boot-orbit is-two"></span>
-        <span class="huuk-boot-monogram">H</span>
-      </div>
-      <p class="huuk-boot-brand">Huuk<span>by teenueng</span></p>
-      <p class="huuk-boot-title">Getting your studio ready</p>
-      <p class="huuk-boot-sub">
-        {{ workspaceGatePending ? 'Loading your workspace…' : 'Restoring your session…' }}
-      </p>
-      <div class="huuk-boot-track" aria-hidden="true"><span class="huuk-boot-sweep"></span></div>
-      <p class="huuk-boot-status"><span class="huuk-boot-pulse" aria-hidden="true"></span>Loading</p>
-      <div v-if="slowBoot || slowWorkspace" class="huuk-boot-slow">
-        <p>This is taking longer than usual. Check your connection and try again.</p>
-        <button type="button" class="btn w-auto" @click="reloadPage">{{ t('common.reload') }}</button>
-      </div>
+  <!-- Session restore / workspace lookup: branded splash instead of a blank screen. -->
+  <div v-else-if="!ready || workspaceGatePending" class="min-h-screen grid place-items-center bg-wash" role="status" aria-live="polite">
+    <div class="text-center grid gap-2">
+      <div class="text-2xl font-black tracking-[0.2em] text-ink">HUUK</div>
+      <div class="text-xs font-semibold uppercase tracking-wider text-muted">{{ t('common.loading') }}</div>
     </div>
   </div>
   <!-- Workspace lookup failed: give the user a retry instead of an empty shell. -->

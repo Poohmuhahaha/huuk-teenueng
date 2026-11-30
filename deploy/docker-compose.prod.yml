@@ -80,6 +80,13 @@ services:
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       TIKTOK_CLIENT_KEY: ${TIKTOK_CLIENT_KEY:-}
       TIKTOK_CLIENT_SECRET: ${TIKTOK_CLIENT_SECRET:-}
+      # Optional Cloudflare R2 media storage. All four credentials must be set;
+      # otherwise uploads stay on the api-data volume.
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
     volumes:
       - api-data:/app/data
     expose:
@@ -109,6 +116,7 @@ services:
       - ../app/dist:/srv/dist:ro
       - caddy-data:/data
       - caddy-config:/config
+      - caddy-logs:/var/log/caddy
     networks:
       - internal
     logging:
@@ -122,6 +130,7 @@ volumes:
   api-data:
   caddy-data:
   caddy-config:
+  caddy-logs:
 
 networks:
   internal:

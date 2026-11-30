@@ -27,7 +27,7 @@ content-planner-huuk/
 
 ## Deploy
 - ไม่ใช้ Docker: `sudo ops/scripts/install.sh` → `http://localhost:8787` (config `/etc/content-planner.env`)
-- Docker: `ops/scripts/deploy.sh init | up [--tls] | smoke | backup | restore | update` (ดู `docs/DEPLOYMENT.md`)
+- Docker: `ops/scripts/deploy.sh init | up [--tls] | smoke | backup | verify-backup | restore | rotate-admin-token | update` (ดู `docs/DEPLOYMENT.md`)
 
 ## Maintenance
 - Lock เดียว: `app/bun.lock` + `server/Cargo.lock` — ห้ามเอา `package-lock.json` กลับมา (CI ใช้ `bun install --frozen-lockfile`)

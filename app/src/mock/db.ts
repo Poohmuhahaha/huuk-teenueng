@@ -30,6 +30,10 @@ export type Post = {
 export interface User {
   name: string
   role: string
+  /** Unique sign-in handle for account-linked directory entries. */
+  username?: string | null
+  /** Sign-in email (auth responses only). */
+  email?: string
   /** SaaS package for the signed-in account ("free" | "pro" | "business"). */
   plan?: string
 }
@@ -199,11 +203,11 @@ export const setup: SetupConfig = {
   owner: 'Studio Owner',
   workspaceName: 'workspace',
   users: [
-    { name: 'Studio Owner', role: 'Owner' },
-    { name: 'Editor Earn', role: 'Editor' },
+    { name: 'Studio Owner', role: 'Owner', username: 'owner' },
+    { name: 'Editor Earn', role: 'Editor', username: 'editor' },
     // Demo client account so the Content Studio path can be tried locally
     // (client@studio.local / demo1234), mirroring DEMO_MODE on the server.
-    { name: 'Studio Client', role: 'Client' },
+    { name: 'Studio Client', role: 'Client', username: 'client' },
   ],
   pillars: ['Pillar I', 'Pillar II', 'Pillar III'],
   formats: ['Long-video', 'Short-video'],

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { choosePlan, currentUser } from '@/core/auth'
+import { usePermission } from '@/core/queries'
 
 const props = defineProps<{
   open: boolean
@@ -11,9 +12,21 @@ const emit = defineEmits<{
   (e: 'selected', plan: string): void
 }>()
 
+const { can } = usePermission()
 const billingCycle = ref<'monthly' | 'yearly'>('monthly')
 const busyPlan = ref<string | null>(null)
 const successMsg = ref('')
+const errorMsg = ref('')
+const canChoosePaid = computed(() => can('users.manage'))
+
+watch(
+  () => props.open,
+  (open) => {
+    if (!open) return
+    errorMsg.value = ''
+    successMsg.value = ''
+  },
+)
 
 const currentPlanId = computed(() => {
   const p = currentUser.value?.plan?.toLowerCase() ?? 'free'
@@ -32,18 +45,20 @@ interface PackageTier {
   yearlyPrice: string
   unit: string
   features: string[]
+  /** Roadmap items are labelled and never sold as available today. */
+  planned?: string[]
 }
 
 const PACKAGES: PackageTier[] = [
   {
     id: 'starter',
     name: 'Starter',
-    description: 'สำหรับครีเอเตอร์เดี่ยวและฟรีแลนซ์ เริ่มต้นวางแผนเป็นระบบ',
+    description: 'สำหรับครีเอเตอร์เดี่ยวและฟรีแลนซ์ เริ่มต้นวางแผนเป็นระบบ · 1 Workspace / 1 ผู้ใช้',
     monthlyPrice: '฿390',
     yearlyPrice: '฿312',
     unit: '/ เดือน',
     features: [
-      '1 บัญชีผู้ใช้ / 1 Workspace',
+      '1 Workspace / 1 บัญชีผู้ใช้',
       'ปฏิทินคอนเทนต์ 12 เดือน (Master Planner)',
       'Content Studio & Markdown Editor',
       'คลังไอเดีย Backlog & แฮชแท็กกรุ๊ป',
@@ -53,58 +68,75 @@ const PACKAGES: PackageTier[] = [
   {
     id: 'growth',
     name: 'Growth',
-    description: 'สำหรับแบรนด์และทีมการตลาดขนาดเล็ก 2–5 คน',
+    description: 'สำหรับแบรนด์และทีมการตลาดขนาดเล็ก 2–5 คน · สูงสุด 5 Workspaces / 5 สมาชิก',
     monthlyPrice: '฿1,290',
     yearlyPrice: '฿1,032',
     unit: '/ เดือน',
     features: [
-      'สูงสุด 5 สมาชิกในทีม (Team RBAC)',
+      'สูงสุด 5 Workspaces และ 5 สมาชิก',
+      'Workspace members & role-based access',
       'จัดการแคมเปญ & บันทึกบัญชีรายรับรายจ่าย',
-      'Dashboard สถิติการเติบโตยอดวิว & Follower',
-      'เชื่อมต่อ Multi-Platform Social OAuth',
-      'อัปโหลด Custom Fonts & Brand Assets',
+      'Meta live mirror & ads dashboard',
+      'YouTube/TikTok sync (beta)',
+      'Scheduled publishing & CMS revisions',
     ],
   },
   {
     id: 'agency',
     name: 'Agency Pro',
-    badge: '★ The Killer Wedge',
+    badge: 'Pilot',
     popular: true,
-    description: 'สำหรับเอเจนซีและทีมโปรดักชันที่ต้องการปิดงานตรวจรวดเร็ว',
+    description: 'สำหรับเอเจนซีที่ต้องการแยก workspace ลูกค้าและคุมสิทธิ์ทีมงาน · สูงสุด 20 Workspaces / 20 สมาชิก',
     monthlyPrice: '฿3,900',
     yearlyPrice: '฿3,120',
     unit: '/ เดือน',
     features: [
-      'Guest Magic Link ส่งตรวจงานจากมือถือ ไม่ต้องล็อกอิน',
-      'Video Timecode Proofing (ตรวจวิดีโอระดับวินาที)',
-      'Visual Diff Slider (ตรวจเทียบภาพ Draft 1 vs 2)',
-      'ส่งออก Executive White-Label PDF Report',
-      'ไม่จำกัดจำนวนชิ้นงานและผู้ส่งตรวจ',
-      'ระบบ Priority Video Transcode พรีวิวรวดเร็ว',
+      'สูงสุด 20 Workspaces และ 20 สมาชิก',
+      'Shared client workspaces แยกแบรนด์ลูกค้า',
+      'Role-based access & account management',
+      'Meta Ads management',
+      'Facebook Page publishing',
+      'Guest review links & approvals',
+      'Guided pilot onboarding',
+    ],
+    planned: [
+      'Instagram/TikTok/YouTube publishing',
+      'Video Timecode Proofing',
+      'Visual Diff Slider',
+      'White-Label PDF Report',
     ],
   },
   {
     id: 'enterprise',
     name: 'Enterprise',
     badge: 'Scale',
-    description: 'สำหรับองค์กรและมีเดียเฮาส์ที่ดูแลลูกค้าหลายสิบแบรนด์',
+    description: 'สำหรับองค์กรที่มีหลายแบรนด์และต้องการทีมช่วยติดตั้ง · สูงสุด 50 Workspaces / 50 สมาชิก',
     monthlyPrice: '฿8,900',
     yearlyPrice: '฿7,120',
     unit: '/ เดือน',
     features: [
-      'ไม่จำกัดจำนวน Workspaces และแบรนด์ลูกค้า',
-      'Custom Domain พอร์ทัลตรวจงาน (review.agency.com)',
-      'Dedicated Object Storage & High Concurrency',
-      'เข้าถึงเครือข่าย On-Demand Micro-Editing',
-      'ทีมซัพพอร์ตและผู้จัดการดูแลระบบเฉพาะราย 24/7',
+      'สูงสุด 50 Workspaces และ 50 สมาชิก',
+      'Workspace members & role matrix',
+      'Cloudflare R2 media storage',
+      'Guided migration & support',
+    ],
+    planned: [
+      'Custom Domain พอร์ทัลตรวจงาน',
+      'Priority Video Transcode',
+      'ทีมซัพพอร์ตเฉพาะราย 24/7',
     ],
   },
 ]
 
 async function selectPackage(planId: string): Promise<void> {
   if (busyPlan.value) return
+  if (!canChoosePaid.value) {
+    errorMsg.value = 'แพ็กเกจเสียเงินต้องให้ทีมงานเป็นผู้เปิดใช้งาน กรุณาติดต่อ support@teenueng.com'
+    return
+  }
   busyPlan.value = planId
   successMsg.value = ''
+  errorMsg.value = ''
   try {
     await choosePlan(planId)
     successMsg.value = `เปลี่ยนแพ็กเกจเป็น ${planId.toUpperCase()} สำเร็จ`
@@ -156,7 +188,7 @@ async function selectPackage(planId: string): Promise<void> {
             เลือกแพ็กเกจเพื่อยกระดับงานคอนเทนต์
           </h2>
           <p class="text-sm text-muted mt-2 leading-relaxed">
-            เลือกโซลูชันที่ตอบโจทย์ขนาดทีมของคุณ ปลดล็อกระบบตรวจงานคลิปวิดีโอระดับวินาที และ Guest Magic Link
+            เลือกโซลูชันที่ตอบโจทย์ขนาดทีมของคุณ ปลดล็อก guest review link, Facebook Page publishing และ workspace สำหรับลูกค้า
           </p>
 
           <!-- Billing Cycle Pill Toggle -->
@@ -189,6 +221,14 @@ async function selectPackage(planId: string): Promise<void> {
           class="mb-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 text-sm font-semibold text-center animate-fade-in"
         >
           ✓ {{ successMsg }}
+        </div>
+
+        <div
+          v-if="errorMsg"
+          class="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 text-sm font-semibold text-center"
+          role="alert"
+        >
+          {{ errorMsg }}
         </div>
 
         <!-- Packages Grid (4 Columns) -->
@@ -242,6 +282,13 @@ async function selectPackage(planId: string): Promise<void> {
                   </svg>
                   <span class="leading-tight">{{ feat }}</span>
                 </li>
+                <li v-for="(feat, idx) in pkg.planned ?? []" :key="`planned-${idx}`" class="flex items-start gap-2 opacity-60">
+                  <svg class="w-4 h-4 flex-none mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 7v5l3 2" />
+                  </svg>
+                  <span class="leading-tight">{{ feat }} <em class="not-italic font-bold text-[10px] uppercase tracking-wide">Planned</em></span>
+                </li>
               </ul>
             </div>
 
@@ -262,6 +309,7 @@ async function selectPackage(planId: string): Promise<void> {
               >
                 <span v-if="busyPlan === pkg.id" class="inline-block animate-spin text-sm">⟳</span>
                 <span v-if="currentPlanId === pkg.id">แพ็กเกจปัจจุบัน</span>
+                <span v-else-if="!canChoosePaid">ติดต่อทีมงาน</span>
                 <span v-else-if="pkg.popular">เลือก Agency Pro</span>
                 <span v-else>เลือก {{ pkg.name }}</span>
               </button>
@@ -272,7 +320,7 @@ async function selectPackage(planId: string): Promise<void> {
         <!-- Footer Help / Note -->
         <div class="mt-8 pt-4 border-t border-line text-center text-xs text-muted flex flex-wrap items-center justify-between gap-3">
           <span>ต้องการแพ็กเกจสำหรับองค์กรแบบกำหนดเอง? ติดต่อทีมงานได้ที่ <a href="mailto:support@teenueng.com" class="text-ink font-semibold underline">support@teenueng.com</a></span>
-          <span class="muted">ยกเลิกหรือเปลี่ยนแพ็กเกจได้ทุกเมื่อ · ปลอดภัย 100%</span>
+          <span class="muted">แพ็กเกจเสียเงินเปิดใช้งานโดยทีมงาน · ฟีเจอร์ Planned ยังไม่พร้อมใช้</span>
         </div>
       </div>
     </div>

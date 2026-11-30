@@ -1,5 +1,13 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::extract::State;
+use axum::http::{HeaderMap, Request, StatusCode};
+use content_planner_server::error::AppJson;
+use content_planner_server::handlers::{
+    upload_brand_image, upload_font, FontUploadBody, ImageUploadBody,
+};
 use content_planner_server::{app, new_state};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -84,4 +92,151 @@ async fn auth_endpoints_are_rate_limited_per_ip() {
     // Another client IP keeps its own bucket.
     let other = post_json(app, "/api/auth/change-password", "203.0.113.11", body).await;
     assert_eq!(other.status(), StatusCode::UNAUTHORIZED);
+}
+
+fn upload_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}",
+        content_planner_server::store::random_hex(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn png_data(width: u32, height: u32) -> String {
+    let mut bytes = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+}
+
+#[tokio::test]
+async fn local_brand_image_uploads_never_overwrite_duplicate_names() {
+    let dir = upload_temp_dir("huuk-image-race");
+    let state = new_state();
+    state.write().await.images_dir = Some(dir.clone());
+    let data = png_data(64, 64);
+
+    let mut urls = BTreeSet::new();
+    let first = upload_brand_image(
+        State(state.clone()),
+        HeaderMap::new(),
+        AppJson(ImageUploadBody {
+            name: "Race Logo.png".into(),
+            data: data.clone(),
+            kind: "logo".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    urls.insert(first["url"].as_str().unwrap().to_string());
+
+    let second = upload_brand_image(
+        State(state.clone()),
+        HeaderMap::new(),
+        AppJson(ImageUploadBody {
+            name: "Race Logo.png".into(),
+            data: data.clone(),
+            kind: "logo".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    urls.insert(second["url"].as_str().unwrap().to_string());
+
+    assert!(urls.contains("/api/brand/images/race-logo.png"));
+    assert!(urls.contains("/api/brand/images/race-logo-2.png"));
+
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let state = state.clone();
+        let data = data.clone();
+        tasks.push(tokio::spawn(async move {
+            let uploaded = upload_brand_image(
+                State(state),
+                HeaderMap::new(),
+                AppJson(ImageUploadBody {
+                    name: "Race Logo.png".into(),
+                    data,
+                    kind: "logo".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            uploaded["url"].as_str().unwrap().to_string()
+        }));
+    }
+    for task in tasks {
+        urls.insert(task.await.unwrap());
+    }
+
+    assert_eq!(urls.len(), 8, "every concurrent upload gets its own URL");
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .collect();
+    assert_eq!(entries.len(), 8, "no duplicate upload overwrote a file");
+    for entry in entries {
+        assert!(entry.metadata().unwrap().len() > 0);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn local_brand_font_uploads_never_overwrite_duplicate_names() {
+    let dir = upload_temp_dir("huuk-font-race");
+    let state = new_state();
+    state.write().await.fonts_dir = Some(dir.clone());
+    let data = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"wOF2race-font-payload",
+    );
+
+    let mut names = BTreeSet::new();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let state = state.clone();
+        let data = data.clone();
+        tasks.push(tokio::spawn(async move {
+            upload_font(
+                State(state),
+                HeaderMap::new(),
+                AppJson(FontUploadBody {
+                    name: "Race Font.woff2".into(),
+                    data,
+                }),
+            )
+            .await
+            .unwrap()
+            .0
+        }));
+    }
+    for task in tasks {
+        for asset in task.await.unwrap() {
+            if asset.name.starts_with("race-font") {
+                names.insert(asset.name);
+            }
+        }
+    }
+
+    assert_eq!(names.len(), 8, "every concurrent upload gets its own name");
+    assert!(names.contains("race-font.woff2"));
+    assert!(!names.contains("race-font-1.woff2"), "suffixes start at 2");
+    let files = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().unwrap().is_file()
+                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("woff2")
+        })
+        .count();
+    assert_eq!(files, 8, "no duplicate upload overwrote a file");
+    std::fs::remove_dir_all(&dir).ok();
 }

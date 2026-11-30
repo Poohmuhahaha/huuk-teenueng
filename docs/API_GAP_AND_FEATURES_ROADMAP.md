@@ -4,6 +4,11 @@
 > รวบรวมจาก: `middle.md`, `middle-agy.md`, `middle-deepseek.md`, `conclusion.md`, `bugsfound-opencode.md` และ `HUUK_USER_STORIES.md`  
 > วันที่: 22 ตุลาคม 2026  
 > สถานะ: **Active Blueprint for Production Execution**
+>
+> **Update 2026-11-13:** Review Hub MVP (magic link + comments + approve/request changes),
+> plan limits, and Meta Facebook Page publishing backend are implemented. The
+> “Missing” table below is historical for the remaining video proofing / visual
+> diff / white-label / payment-webhook scope; do not re-build the shipped pieces.
 
 ---
 

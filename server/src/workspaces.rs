@@ -9,6 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::billing;
 use crate::error::{ApiError, AppJson};
 use crate::handlers::{current_account, has_read_access, require_perm};
 use crate::model::{workspace_owner_role, WorkspaceSummary, WORKSPACE_OWNER_ROLE};
@@ -18,7 +19,7 @@ use crate::AppState;
 /// Longest accepted workspace name (characters).
 const MAX_WORKSPACE_NAME: usize = 80;
 /// Upper bound on workspaces per deployment.
-const MAX_WORKSPACES: usize = 50;
+pub(crate) const MAX_WORKSPACES: usize = 50;
 
 fn validate_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim().to_string();
@@ -69,8 +70,24 @@ pub async fn create(
         require_perm(&mut store, &headers, "platforms.manage")?;
     }
     let name = validate_name(&body.name)?;
-    if store.visible_workspaces(account.as_deref()).len() >= MAX_WORKSPACES {
-        return Err(ApiError::bad_request("too many workspaces (max 50)"));
+    // Plan caps apply to signed-in accounts; demo/operator callers keep only
+    // the deployment-wide ceiling.
+    let plan = account
+        .as_deref()
+        .and_then(|email| store.accounts.get(email))
+        .map(|account| billing::normalize(&account.plan));
+    let cap = plan
+        .map(|plan| billing::limits(plan).workspace_cap())
+        .unwrap_or(MAX_WORKSPACES);
+    if store.visible_workspaces(account.as_deref()).len() >= cap {
+        let message = match plan {
+            Some(plan) => format!(
+                "your {plan} plan includes {cap} workspace{}; upgrade to create more",
+                if cap == 1 { "" } else { "s" }
+            ),
+            None => format!("too many workspaces (max {MAX_WORKSPACES})"),
+        };
+        return Err(ApiError::bad_request(&message));
     }
     let owner = account.as_deref().unwrap_or_default();
     let workspace = blank_workspace_for(&format!("ws-{}", random_hex(6)), &name, owner);
@@ -89,14 +106,27 @@ pub async fn create(
 /// workspace it becomes that workspace's owner, with the workspace-scoped
 /// permissions but not deployment-wide setup/user administration.
 fn promote_first_workspace_owner(store: &mut Store, email: &str) {
-    let Some(name) = store.accounts.get(email).map(|a| a.name.clone()) else {
+    let Some(account) = store.accounts.get(email) else {
         return;
     };
+    let username = account.username.clone();
     let Some(role) = store
         .setup
         .users
         .iter()
-        .find(|u| u.name == name)
+        .find(|u| {
+            !username.is_empty()
+                && u.username
+                    .as_deref()
+                    .is_some_and(|handle| handle.eq_ignore_ascii_case(&username))
+        })
+        .or_else(|| {
+            store
+                .setup
+                .users
+                .iter()
+                .find(|u| u.username.is_none() && u.name == account.name)
+        })
         .map(|u| u.role.clone())
     else {
         return;
@@ -112,7 +142,13 @@ fn promote_first_workspace_owner(store: &mut Store, email: &str) {
     {
         store.setup.roles.push(workspace_owner_role());
     }
-    if let Some(user) = store.setup.users.iter_mut().find(|u| u.name == name) {
+    if let Some(user) = store.setup.users.iter_mut().find(|u| {
+        (!username.is_empty()
+            && u.username
+                .as_deref()
+                .is_some_and(|handle| handle.eq_ignore_ascii_case(&username)))
+            || (u.username.is_none() && u.name == account.name)
+    }) {
         user.role = WORKSPACE_OWNER_ROLE.into();
     }
     tracing::info!(email = %email, "first workspace created; account promoted to workspace owner");
@@ -136,6 +172,7 @@ pub async fn rename(
 ) -> Result<Json<WorkspaceSummary>, ApiError> {
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "platforms.manage")?;
+    ensure_owner_action(&store, &headers, &id, "rename this workspace")?;
     let name = validate_name(&body.name)?;
     let account = current_account(&store, &headers);
     let workspace = store
@@ -156,6 +193,7 @@ pub async fn remove(
 ) -> Result<Json<Value>, ApiError> {
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "platforms.manage")?;
+    ensure_owner_action(&store, &headers, &id, "delete this workspace")?;
     let account = current_account(&store, &headers);
     let Some(position) = store
         .workspaces
@@ -227,15 +265,10 @@ fn account_name(store: &Store, email: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The directory role of a display name, `Viewer` when the user is gone.
-fn role_for(store: &Store, name: &str) -> String {
-    store
-        .setup
-        .users
-        .iter()
-        .find(|u| u.name == name)
-        .map(|u| u.role.clone())
-        .unwrap_or_else(|| "Viewer".to_string())
+/// The directory role of an account, `Viewer` when the user is gone. Usernames
+/// disambiguate accounts that share a display name.
+fn role_for(store: &Store, email: &str) -> String {
+    store.role_for_account(email)
 }
 
 fn members_view(store: &Store, id: &str) -> Result<WorkspaceMembers, ApiError> {
@@ -254,7 +287,7 @@ fn members_view(store: &Store, id: &str) -> Result<WorkspaceMembers, ApiError> {
                 let name = account_name(store, email);
                 MemberView {
                     email: email.clone(),
-                    role: role_for(store, &name),
+                    role: role_for(store, email),
                     name,
                 }
             })
@@ -267,6 +300,17 @@ fn members_view(store: &Store, id: &str) -> Result<WorkspaceMembers, ApiError> {
 /// the owner — members cannot manage the list. Anonymous callers are rejected
 /// before that, since `current_account` also yields `None` without a session.
 fn ensure_owner(store: &Store, headers: &HeaderMap, id: &str) -> Result<(), ApiError> {
+    ensure_owner_action(store, headers, id, "manage members")
+}
+
+/// Owner gate shared by workspace mutation and member endpoints. `action` is
+/// interpolated into the error so the caller knows what was denied.
+fn ensure_owner_action(
+    store: &Store,
+    headers: &HeaderMap,
+    id: &str,
+    action: &str,
+) -> Result<(), ApiError> {
     let workspace = store
         .workspace(id)
         .ok_or_else(|| ApiError::not_found("workspace not found"))?;
@@ -274,14 +318,20 @@ fn ensure_owner(store: &Store, headers: &HeaderMap, id: &str) -> Result<(), ApiE
         return Err(ApiError::unauthorized("authentication required"));
     }
     match current_account(store, headers) {
-        Some(email)
-            if !workspace.owner.is_empty() && !workspace.owner.eq_ignore_ascii_case(&email) =>
-        {
-            Err(ApiError::forbidden(
-                "only the workspace owner can manage members",
-            ))
+        Some(email) => {
+            // Do not reveal that another account's workspace exists.
+            if !workspace.visible_to(Some(&email)) {
+                return Err(ApiError::not_found("workspace not found"));
+            }
+            if !workspace.owner.is_empty() && !workspace.owner.eq_ignore_ascii_case(&email) {
+                return Err(ApiError::forbidden(&format!(
+                    "only the workspace owner can {action}"
+                )));
+            }
+            Ok(())
         }
-        _ => Ok(()),
+        // Demo mode / operator recovery token.
+        None => Ok(()),
     }
 }
 
@@ -332,6 +382,39 @@ pub async fn add_member(
                 "that account already owns or belongs to this workspace",
             ));
         }
+    }
+    // Seat limits come from the workspace owner's plan. Demo/operator callers
+    // and legacy ownerless workspaces keep the previous unlimited behaviour.
+    if current_account(&store, &headers).is_some() {
+        if let Some(owner_email) = store
+            .workspace(&id)
+            .map(|workspace| workspace.owner.clone())
+            .filter(|owner| !owner.is_empty())
+        {
+            if let Some(owner) = store.accounts.get(&owner_email) {
+                let plan = billing::normalize(&owner.plan);
+                let cap = billing::limits(plan).member_cap();
+                let members = store
+                    .workspace(&id)
+                    .map(|workspace| workspace.members.len())
+                    .unwrap_or_default();
+                if members >= cap {
+                    let message = if cap == 0 {
+                        format!(
+                            "the {plan} plan does not include workspace members; upgrade to add them"
+                        )
+                    } else {
+                        format!(
+                            "the {plan} plan allows {cap} workspace member{}; upgrade to add more",
+                            if cap == 1 { "" } else { "s" }
+                        )
+                    };
+                    return Err(ApiError::bad_request(&message));
+                }
+            }
+        }
+    }
+    if let Some(workspace) = store.workspace_mut(&id) {
         workspace.members.push(email);
     }
     tracing::info!(workspace = %id, "workspace member added");

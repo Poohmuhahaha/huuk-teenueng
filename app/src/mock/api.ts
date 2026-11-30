@@ -14,6 +14,9 @@ import type {
 import type {
   Api, OptionList, AuthResult, ImportResult, OauthMode, OauthStatus, OauthStart, OauthPending, AccountInfo,
   ContentDraft, ContentPatchInput, CreatedAccount,
+  PublicReview, ReviewComment, ReviewCommentInput, ReviewCommentResult, ReviewDecision,
+  ReviewDecisionInput, ReviewDecisionResult, ReviewLinkCreateOptions, ReviewLinkCreated, ReviewLinkSummary,
+  SocialPublishInput, SocialPublishResult,
 } from '@/api/contract'
 import { validProfileHandle } from '@/core/platforms'
 import {
@@ -136,7 +139,10 @@ export async function addUser(name: string, role: string): Promise<SetupConfig> 
   const n = name.trim()
   if (!n) throw new Error('name is required')
   checkLen('name', n, MAX_TEXT)
-  if (setup.users.some((u) => u.name.toLowerCase() === n.toLowerCase())) throw new Error(`user '${n}' already exists`)
+  // Account-linked rows carry a username and may share a display name.
+  if (setup.users.some((u) => !u.username && u.name.toLowerCase() === n.toLowerCase())) {
+    throw new Error(`user '${n}' already exists`)
+  }
   const r = role.trim() || 'Editor'
   if (!setup.roles.some((role) => role.name === r)) throw new Error(`unknown role '${r}'`)
   setup.users.push({ name: n, role: r })
@@ -146,9 +152,22 @@ export async function addUser(name: string, role: string): Promise<SetupConfig> 
 export async function removeUser(name: string): Promise<SetupConfig> {
   requirePerm('users.manage')
   await wait()
-  if (!setup.users.some((u) => u.name === name)) throw new Error('user not found')
+  const key = name.trim().replace(/^@/, '')
+  let index = setup.users.findIndex(
+    (u) => Boolean(u.username) && u.username!.toLowerCase() === key.toLowerCase(),
+  )
+  if (index < 0) {
+    const sameName = setup.users
+      .map((user, position) => ({ user, position }))
+      .filter(({ user }) => user.name === key)
+    if (sameName.length === 0) throw new Error('user not found')
+    if (sameName.length > 1) {
+      throw new Error('multiple users share that name; remove by username')
+    }
+    index = sameName[0].position
+  }
   if (setup.users.length <= 1) throw new Error('cannot remove the last user')
-  setup.users = setup.users.filter((u) => u.name !== name)
+  setup.users.splice(index, 1)
   return clone(setup)
 }
 
@@ -178,6 +197,7 @@ export async function removeRole(name: string): Promise<SetupConfig> {
 
 interface Account {
   name: string
+  username: string
   email: string
   password: string
   role: string
@@ -193,21 +213,72 @@ const SESSION_TTL = 7 * 24 * 60 * 60 * 1000
 
 // Seeded demo accounts. Plain-text passwords are fine in the wireframe mock.
 const accounts: Account[] = [
-  { name: 'Studio Owner', email: 'owner@studio.local', password: 'demo1234', role: 'Owner', plan: 'free' },
-  { name: 'Editor Earn', email: 'editor@studio.local', password: 'demo1234', role: 'Editor', plan: 'free' },
-  { name: 'Studio Client', email: 'client@studio.local', password: 'demo1234', role: 'Client', plan: 'free' },
+  { name: 'Studio Owner', username: 'owner', email: 'owner@studio.local', password: 'demo1234', role: 'Owner', plan: 'free' },
+  { name: 'Editor Earn', username: 'editor', email: 'editor@studio.local', password: 'demo1234', role: 'Editor', plan: 'free' },
+  { name: 'Studio Client', username: 'client', email: 'client@studio.local', password: 'demo1234', role: 'Client', plan: 'free' },
 ]
 
 const sessions = new Map<string, Session>()
 let activeToken: string | null = null
 
 const normEmail = (email: string): string => email.trim().toLowerCase()
+const normUsername = (username: string): string => username.trim().replace(/^@/, '').toLowerCase()
+
+/** Validates a chosen username; mirrors the server's format rules. */
+function checkUsername(raw: string): string {
+  const value = normUsername(raw)
+  if (value.length < 3) throw new Error('username must be at least 3 characters')
+  if (value.length > 30) throw new Error('username must be at most 30 characters')
+  if (!/^[a-z0-9](?:[a-z0-9._-]{1,28}[a-z0-9])$/.test(value)) {
+    throw new Error('username must start and end with a letter or number and may only contain letters, numbers, dots, underscores and dashes')
+  }
+  return value
+}
+
+/** Slug used for OAuth/admin-created accounts that did not choose a handle. */
+function generatedUsername(raw: string): string {
+  let out = ''
+  let previousSep = false
+  for (const char of normUsername(raw)) {
+    const ch = /[a-z0-9]/.test(char) ? char : '-'
+    if (ch === '-') {
+      if (!out || previousSep) continue
+      previousSep = true
+    } else {
+      previousSep = false
+    }
+    out += ch
+    if (out.length >= 30) break
+  }
+  out = out.replace(/^[-._]+|[-._]+$/g, '')
+  return out.length >= 3 ? out : 'user'
+}
+
+function uniqueUsername(preferred: string, excludeEmail?: string): string {
+  const base = generatedUsername(preferred)
+  const taken = new Set(
+    accounts.filter((a) => a.email !== excludeEmail).map((a) => a.username),
+  )
+  if (!taken.has(base)) return base
+  for (let n = 2; n < 10_000; n += 1) {
+    const suffix = `-${n}`
+    const candidate = `${base.slice(0, 30 - suffix.length)}${suffix}`
+    if (!taken.has(candidate)) return candidate
+  }
+  return `${base.slice(0, 22)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function directoryForAccount(account: Account): User | undefined {
+  return setup.users.find(
+    (u) => u.username && u.username.toLowerCase() === account.username.toLowerCase(),
+  ) ?? setup.users.find((u) => !u.username && u.name === account.name)
+}
 
 // Role follows the Setup directory; an account whose directory entry was
 // removed falls back to Viewer (mirrors the server's `user_view`).
 function accountUser(a: Account): User {
-  const dir = setup.users.find((u) => u.name === a.name)
-  return { name: a.name, role: dir ? dir.role : 'Viewer', plan: a.plan }
+  const dir = directoryForAccount(a)
+  return { name: a.name, username: a.username, email: a.email, role: dir ? dir.role : 'Viewer', plan: a.plan }
 }
 
 function sessionUser(t: string | null): User | null {
@@ -245,31 +316,37 @@ function requirePerm(perm: Permission): void {
   if (!role || !role.permissions.includes(perm)) throw new Error(`403 forbidden: ${perm}`)
 }
 
-export async function register(v: { name: string; email: string; password: string }): Promise<AuthResult> {
+export async function register(v: {
+  name: string
+  username: string
+  email: string
+  password: string
+}): Promise<AuthResult> {
   await wait(200)
   if (!setup.allowRegistration) throw new Error('registration is disabled')
   const name = v.name.trim()
   if (!name) throw new Error('name is required')
+  const username = checkUsername(v.username)
   const email = normEmail(v.email)
   if (!email.includes('@')) throw new Error('a valid email is required')
   if (v.password.length < 12) throw new Error('password must be at least 12 characters')
   if (email.length > 254) throw new Error('a valid email is required')
   if (accounts.some((a) => a.email === email)) throw new Error('email already registered')
-  if (accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) throw new Error('name already taken')
-  const dir = setup.users.find((u) => u.name.toLowerCase() === name.toLowerCase())
-  // Self-serve signup: the workspace creator owns it (mirrors the server).
+  if (accounts.some((a) => a.username === username)) throw new Error('username already taken')
+  // Display names are labels and may repeat; the username is the identity.
   const selfServeRole = setup.roles.some((r) => r.name === 'Owner') ? 'Owner' : 'Editor'
-  const account: Account = { name, email, password: v.password, role: dir?.role ?? selfServeRole, plan: 'free' }
+  const account: Account = { name, username, email, password: v.password, role: selfServeRole, plan: 'free' }
   accounts.push(account)
-  if (!setup.users.some((u) => u.name.toLowerCase() === name.toLowerCase())) {
-    setup.users.push({ name, role: selfServeRole })
-  }
+  setup.users.push({ name, role: selfServeRole, username })
   return { token: startSession(email), user: clone(accountUser(account)) }
 }
 
-export async function login(email: string, password: string): Promise<AuthResult> {
+export async function login(identifier: string, password: string): Promise<AuthResult> {
   await wait(200)
-  const account = accounts.find((a) => a.email === normEmail(email))
+  const value = identifier.trim().toLowerCase()
+  const account =
+    accounts.find((a) => a.email === normEmail(value))
+    ?? accounts.find((a) => a.username === value)
   if (!account || account.password !== password) throw new Error('invalid email or password')
   return { token: startSession(account.email), user: clone(accountUser(account)) }
 }
@@ -294,8 +371,8 @@ export async function updateProfile(name: string): Promise<{ user: User }> {
   const session = activeToken ? sessions.get(activeToken) : undefined
   const account = session ? accounts.find((a) => a.email === session.email) : undefined
   if (!account) throw new Error('401 unauthorized')
-  if (accounts.some((a) => a.name === n && a !== account)) throw new Error('name already taken')
-  const dir = setup.users.find((u) => u.name === account.name)
+  // Display names may repeat; only the username identifies the account.
+  const dir = directoryForAccount(account)
   if (dir) dir.name = n
   account.name = n
   return { user: clone(accountUser(account)) }
@@ -307,6 +384,8 @@ export async function setPlan(plan: string): Promise<{ user: User }> {
   const next = plan.trim().toLowerCase()
   const validPlans = ['free', 'starter', 'growth', 'agency', 'pro', 'business', 'enterprise']
   if (!validPlans.includes(next)) throw new Error('unknown plan')
+  // Paid packages are an operator action until billing verifies payment.
+  if (next !== 'free') requirePerm('users.manage')
   account.plan = next
   return { user: clone(accountUser(account)) }
 }
@@ -335,10 +414,11 @@ export async function listAccounts(): Promise<AccountInfo[]> {
   return accounts
     .map((a) => ({
       name: a.name,
+      username: a.username,
       email: a.email,
       sessions: [...sessions.values()].filter((s) => s.email === a.email && s.expiresAt > now).length,
     }))
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.username.localeCompare(b.username))
 }
 
 export async function deleteAccount(email: string): Promise<{ ok: boolean }> {
@@ -354,12 +434,39 @@ export async function deleteAccount(email: string): Promise<{ ok: boolean }> {
       if (activeToken === t) activeToken = null
     }
   }
-  // Roles live on the directory entry — drop it too (keep at least one).
+  // Roles live on the directory entry — drop the username-linked row (keep at
+  // least one row so the role matrix never becomes empty).
   if (setup.users.length > 1) {
-    const idx = setup.users.findIndex((u) => u.name.toLowerCase() === account.name.toLowerCase())
+    const idx = setup.users.findIndex((u) =>
+      account.username
+        ? u.username?.toLowerCase() === account.username.toLowerCase()
+        : !u.username && u.name.toLowerCase() === account.name.toLowerCase(),
+    )
     if (idx >= 0) setup.users.splice(idx, 1)
   }
   return { ok: true }
+}
+
+export async function resetAccountPassword(
+  email: string,
+): Promise<{ ok: boolean; temporaryPassword: string }> {
+  requirePerm('users.manage')
+  await wait()
+  const target = normEmail(email)
+  const account = accounts.find((a) => a.email === target)
+  if (!account) throw new Error('account not found')
+  if (account.email === activeAccount()?.email) {
+    throw new Error('use the change-password form for your own account')
+  }
+  const temporaryPassword = `cp-${Math.random().toString(36).slice(2, 14)}`
+  account.password = temporaryPassword
+  for (const [token, session] of sessions) {
+    if (session.email === account.email) {
+      sessions.delete(token)
+      if (activeToken === token) activeToken = null
+    }
+  }
+  return { ok: true, temporaryPassword }
 }
 
 export async function logoutAll(sessionToken?: string): Promise<{ ok: boolean }> {
@@ -866,6 +973,7 @@ export async function renameWorkspace(id: string, name: string): Promise<Workspa
   if (trimmed.length > 80) throw new Error('workspace name is too long (max 80)')
   const ws = workspaces.find((w) => w.id === id)
   if (!ws) throw new Error('workspace not found')
+  ensureOwner(ws)
   ws.name = trimmed
   return workspaceSummary(ws)
 }
@@ -876,6 +984,7 @@ export async function deleteWorkspace(id: string): Promise<{ deleted: string; fa
   if (workspaces.length <= 1) throw new Error('the last workspace cannot be deleted — create another one first')
   const index = workspaces.findIndex((w) => w.id === id)
   if (index < 0) throw new Error('workspace not found')
+  ensureOwner(workspaces[index])
   workspaces.splice(index, 1)
   return { deleted: id, fallback: workspaces[0].id }
 }
@@ -903,9 +1012,12 @@ function memberName(email: string): string {
   return normEmail(email).split('@')[0] || normEmail(email)
 }
 
-/** Directory role of a display name, `Viewer` when the user is gone. */
-function memberRole(name: string): string {
-  return setup.users.find((u) => u.name === name)?.role ?? 'Viewer'
+/** Directory role of an account, `Viewer` when the user is gone. Matched by
+ * username so duplicate display names cannot inherit another role. */
+function memberRole(email: string): string {
+  const account = accounts.find((a) => a.email === normEmail(email))
+  if (!account) return 'Viewer'
+  return directoryForAccount(account)?.role ?? 'Viewer'
 }
 
 function membersView(ws: MockWorkspace): WorkspaceMembers {
@@ -913,7 +1025,7 @@ function membersView(ws: MockWorkspace): WorkspaceMembers {
     owner: { email: ws.owner, name: memberName(ws.owner), role: 'Owner' },
     members: ws.members.map((email) => {
       const name = memberName(email)
-      return { email: normEmail(email), name, role: memberRole(name) }
+      return { email: normEmail(email), name, role: memberRole(email) }
     }),
   }
 }
@@ -1508,10 +1620,212 @@ export async function getPublicContent(slug: string): Promise<PublicContent> {
   }
 }
 
+// ---- review hub: share links + public comments/decisions ----
+
+interface MockReviewLink {
+  id: string
+  token: string
+  contentId: string
+  createdAt: string
+  expiresAt: string
+  revoked: boolean
+  allowDownload: boolean
+  decision: ReviewDecision | null
+  decisionNote: string
+  decidedAt: string | null
+  comments: ReviewComment[]
+}
+
+const reviewLinks: MockReviewLink[] = []
+const REVIEW_DEFAULT_HOURS = 72
+const REVIEW_MAX_HOURS = 720
+const REVIEW_MAX_COMMENTS = 500
+
+function reviewToken(): string {
+  let token = ''
+  while (token.length < 64) token += Math.random().toString(16).slice(2)
+  return token.slice(0, 64)
+}
+
+function reviewUrl(token: string): string {
+  const origin = typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'https://huuk.teenueng.com'
+  return `${origin}/#/review/${token}`
+}
+
+function activeReviewLink(token: string): MockReviewLink {
+  const link = reviewLinks.find((item) => item.token === token)
+  if (!link || link.revoked || new Date(link.expiresAt).getTime() <= Date.now()) {
+    throw new Error('review not found')
+  }
+  return link
+}
+
+export async function createReviewLink(
+  contentId: string,
+  opts: ReviewLinkCreateOptions = {},
+): Promise<ReviewLinkCreated> {
+  requirePerm('content.publish')
+  await wait()
+  const item = content.find((c) => c.id === contentId)
+  if (!item) throw new Error('content not found')
+  const hours = opts.expiresHours ?? REVIEW_DEFAULT_HOURS
+  if (!Number.isInteger(hours) || hours <= 0 || hours > REVIEW_MAX_HOURS) {
+    throw new Error(`expiresHours must be between 1 and ${REVIEW_MAX_HOURS}`)
+  }
+  const token = reviewToken()
+  const createdAt = nowIso()
+  const expiresAt = new Date(Date.now() + hours * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const link: MockReviewLink = {
+    id: uid('rl'),
+    token,
+    contentId,
+    createdAt,
+    expiresAt,
+    revoked: false,
+    allowDownload: Boolean(opts.allowDownload),
+    decision: null,
+    decisionNote: '',
+    decidedAt: null,
+    comments: [],
+  }
+  reviewLinks.unshift(link)
+  return {
+    id: link.id,
+    token,
+    url: reviewUrl(token),
+    createdAt,
+    expiresAt,
+    allowDownload: link.allowDownload,
+  }
+}
+
+export async function listReviewLinks(contentId: string): Promise<ReviewLinkSummary[]> {
+  requirePerm('content.publish')
+  await wait(60)
+  return reviewLinks
+    .filter((link) => link.contentId === contentId)
+    .map((link) => ({
+      id: link.id,
+      createdAt: link.createdAt,
+      expiresAt: link.expiresAt,
+      revoked: link.revoked,
+      allowDownload: link.allowDownload,
+      commentCount: link.comments.length,
+      decision: link.decision,
+    }))
+}
+
+export async function revokeReviewLink(id: string): Promise<{ ok: boolean }> {
+  requirePerm('content.publish')
+  await wait()
+  const link = reviewLinks.find((item) => item.id === id)
+  if (!link) throw new Error('review link not found')
+  link.revoked = true
+  return { ok: true }
+}
+
+export async function getPublicReview(token: string): Promise<PublicReview> {
+  await wait(80)
+  const link = activeReviewLink(token)
+  const item = content.find((c) => c.id === link.contentId)
+  if (!item) throw new Error('review not found')
+  return {
+    content: {
+      id: item.id,
+      title: item.title,
+      excerpt: item.excerpt,
+      body: item.body,
+      kind: item.kind,
+      heroImageUrl: item.heroImageUrl,
+      version: item.version,
+      updatedAt: item.updatedAt,
+      author: item.author,
+    },
+    workspaceName: setup.workspaceName || 'workspace',
+    expiresAt: link.expiresAt,
+    allowDownload: link.allowDownload,
+    decision: link.decision,
+    decisionNote: link.decisionNote,
+    decidedAt: link.decidedAt,
+    comments: clone(link.comments),
+  }
+}
+
+export async function addReviewComment(
+  token: string,
+  input: ReviewCommentInput,
+): Promise<ReviewCommentResult> {
+  await wait()
+  const link = activeReviewLink(token)
+  if (link.comments.length >= REVIEW_MAX_COMMENTS) throw new Error('this review has reached its comment limit')
+  const authorName = input.authorName.trim()
+  const body = input.body.trim()
+  if (!authorName) throw new Error('authorName is required')
+  if (authorName.length > 80) throw new Error('authorName must be at most 80 characters')
+  if (!body) throw new Error('body is required')
+  if (body.length > 4000) throw new Error('body must be at most 4000 characters')
+  const comment: ReviewComment = {
+    id: uid('rc'),
+    authorName,
+    body,
+    createdAt: nowIso(),
+  }
+  link.comments.push(comment)
+  return { comment: clone(comment) }
+}
+
+export async function submitReviewDecision(
+  token: string,
+  input: ReviewDecisionInput,
+): Promise<ReviewDecisionResult> {
+  await wait()
+  const link = activeReviewLink(token)
+  if (input.decision !== 'approved' && input.decision !== 'changes_requested') {
+    throw new Error('decision must be approved or changes_requested')
+  }
+  const note = (input.note ?? '').trim()
+  if (note.length > 2000) throw new Error('note must be at most 2000 characters')
+  link.decision = input.decision
+  link.decisionNote = note
+  link.decidedAt = nowIso()
+  return {
+    decision: link.decision,
+    decisionNote: link.decisionNote,
+    decidedAt: link.decidedAt,
+  }
+}
+
+export async function publishContentSocial(
+  id: string,
+  input: SocialPublishInput,
+): Promise<SocialPublishResult> {
+  requirePerm('content.publish')
+  await wait(180)
+  const c = content.find((x) => x.id === id)
+  if (!c) throw new Error('content not found')
+  const meta = connections.find((x) => x.id === 'meta')
+  if (!meta || meta.status !== 'connected' || !meta.externalId) {
+    throw new Error('connect a Meta Page before publishing')
+  }
+  const message = (input.message ?? '').trim()
+    || (c.excerpt.trim() ? `${c.title}\n\n${c.excerpt}` : c.title)
+  if (message.length > 60000) throw new Error('message is too long (max 60000 characters)')
+  const postId = `${meta.externalId}_${Date.now()}`
+  return {
+    platform: 'facebook',
+    externalId: postId,
+    url: `https://www.facebook.com/${meta.externalId}/posts/${postId.split('_')[1]}`,
+    publishedAt: nowIso(),
+  }
+}
+
 // ---- admin onboarding ----
 
 export async function createAccount(v: {
   name: string
+  username?: string
   email: string
   role: string
   password?: string
@@ -1524,19 +1838,29 @@ export async function createAccount(v: {
   if (!email.includes('@')) throw new Error('a valid email is required')
   if (!setup.roles.some((r) => r.name === v.role)) throw new Error(`unknown role '${v.role}'`)
   if (accounts.some((a) => a.email === email)) throw new Error('email already registered')
-  if (accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) throw new Error('name already taken')
+  const username = v.username?.trim()
+    ? checkUsername(v.username)
+    : uniqueUsername(email, email)
+  if (accounts.some((a) => a.username === username)) throw new Error('username already taken')
 
   const generated = !v.password
   const password = v.password || `cp-${Math.random().toString(36).slice(2, 14)}`
   if (!generated && password.length < 12) throw new Error('password must be at least 12 characters')
 
-  const dir = setup.users.find((u) => u.name.toLowerCase() === name.toLowerCase())
-  if (dir) dir.role = v.role
-  else setup.users.push({ name, role: v.role })
-  accounts.push({ name, email, password, role: v.role, plan: 'free' })
+  const dir =
+    setup.users.find((u) => u.username?.toLowerCase() === username)
+    ?? setup.users.find((u) => !u.username && u.name.toLowerCase() === name.toLowerCase())
+  if (dir) {
+    dir.name = name
+    dir.role = v.role
+    dir.username = username
+  } else {
+    setup.users.push({ name, role: v.role, username })
+  }
+  accounts.push({ name, username, email, password, role: v.role, plan: 'free' })
   return {
     ok: true,
-    account: { name, email, sessions: 0, role: v.role },
+    account: { name, username, email, sessions: 0, role: v.role },
     temporaryPassword: generated ? password : null,
   }
 }
@@ -1544,7 +1868,7 @@ export async function createAccount(v: {
 // Compile-time proof that the mock implements the full contract.
 const _api: Api = {
   listPosts, getSetup, saveSetup, addOption, addUser, removeUser, addRole, removeRole,
-  register, login, changePassword, updateProfile, setPlan, me, logout, listAccounts, deleteAccount, logoutAll,
+  register, login, changePassword, updateProfile, setPlan, me, logout, listAccounts, deleteAccount, resetAccountPassword, logoutAll,
   listFonts, uploadFont, deleteFont, uploadBrandImage, deleteBrandImage,
   listCampaigns, getCampaign, createCampaign, updateCampaign, deleteCampaign,
   lockPost, unlockPost, updatePost, addPost, deletePost,
@@ -1561,7 +1885,8 @@ const _api: Api = {
   createAccount,
   listContent, getContent, createContent, updateContent, publishContent, unpublishContent,
   scheduleContent, deleteContent, duplicateContent, listContentRevisions, getContentRevision,
-  restoreContentRevision, listPublicContent, getPublicContent,
+  restoreContentRevision, listPublicContent, getPublicContent, publishContentSocial,
+  createReviewLink, listReviewLinks, revokeReviewLink, getPublicReview, addReviewComment, submitReviewDecision,
 }
 export const mockApi: Api = _api
 export default mockApi

@@ -96,6 +96,10 @@ pub struct FontAsset {
 pub struct User {
     pub name: String,
     pub role: String,
+    /// Unique sign-in handle for directory entries that belong to an account.
+    /// Manual staff entries carry no username.
+    #[serde(default)]
+    pub username: Option<String>,
 }
 
 fn default_workspace_name() -> String {
@@ -1019,6 +1023,45 @@ impl Content {
     }
 }
 
+// ---- Review Hub: shareable review links + client comments ----
+
+/// One comment a reviewer left on a shared review link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewComment {
+    pub id: String,
+    pub author_name: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// A public review link bound to one content item and workspace. Only the
+/// token hash is stored (`store::session_key`), never the raw bearer token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewLink {
+    pub id: String,
+    pub token_hash: String,
+    pub workspace_id: String,
+    pub content_id: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub allow_download: bool,
+    #[serde(default)]
+    pub comments: Vec<ReviewComment>,
+    /// approved | changes_requested | None (not decided yet)
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub decision_note: String,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(
@@ -1113,6 +1156,10 @@ pub struct VersionBody {
 )]
 pub struct NewAccountBody {
     pub name: String,
+    /// Unique sign-in handle. Generated from the email when omitted so older
+    /// admin clients keep working.
+    #[serde(default)]
+    pub username: String,
     pub email: String,
     pub role: String,
     /// Optional initial password; when omitted the server generates one and

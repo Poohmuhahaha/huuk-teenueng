@@ -18,9 +18,17 @@ check-types:
     just gen-types
     git diff --exit-code app/src/api/types/
 
-# Run backend and frontend concurrently
+# Run the whole dev stack (Postgres + API + frontend, LAN-accessible)
 dev:
-    bash ops/scripts/dev.sh
+    bash ops/scripts/dev.sh --db --host
+
+# Run the dev stack on localhost only
+dev-local:
+    bash ops/scripts/dev.sh --db
+
+# Frontend only with in-memory mock data (LAN-accessible)
+dev-mock:
+    bash ops/scripts/dev.sh --mock --host
 
 # Full local CI gate (must pass before any commit or PR)
 ci:

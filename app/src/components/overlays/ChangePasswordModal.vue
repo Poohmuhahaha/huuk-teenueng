@@ -42,6 +42,10 @@ async function submit(): Promise<void> {
     error.value = t('auth.passwordsNoMatch')
     return
   }
+  if (newPassword.value.length < 12) {
+    error.value = t('auth.passwordHint')
+    return
+  }
   if (newPassword.value !== confirmPassword.value) {
     error.value = t('auth.passwordsNoMatch')
     return
@@ -75,9 +79,10 @@ async function submit(): Promise<void> {
           <label class="lbl" for="cp-old">{{ t('auth.oldPassword') }}</label>
           <input id="cp-old" ref="oldField" v-model="oldPassword" class="field" type="password" autocomplete="current-password" required minlength="8" />
           <label class="lbl" for="cp-new">{{ t('auth.newPassword') }}</label>
-          <input id="cp-new" v-model="newPassword" class="field" type="password" autocomplete="new-password" required minlength="8" />
+          <input id="cp-new" v-model="newPassword" class="field" type="password" autocomplete="new-password" required minlength="12" />
+          <p class="lp-field-hint">{{ t('auth.passwordHint') }}</p>
           <label class="lbl" for="cp-confirm">{{ t('auth.confirmNew') }}</label>
-          <input id="cp-confirm" v-model="confirmPassword" class="field" type="password" autocomplete="new-password" required minlength="8" />
+          <input id="cp-confirm" v-model="confirmPassword" class="field" type="password" autocomplete="new-password" required minlength="12" />
           <p v-if="error" class="mt-2 text-sm font-bold text-danger" role="alert">{{ error }}</p>
           <p v-if="done" class="mt-2 text-sm font-bold text-success" role="status">{{ t('auth.passwordChanged') }}</p>
           <div class="actions flex justify-end gap-2 mt-4 pt-4 border-t border-line">

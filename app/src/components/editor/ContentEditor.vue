@@ -5,22 +5,39 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   useBrand, useContentItem, useContentRevisions, useDeleteContent, useDuplicateContent,
-  usePermission, usePublishContent, useRestoreContentRevision, useScheduleContent,
+  usePermission, usePlatforms, usePublishContent, useRestoreContentRevision, useScheduleContent,
   useUnpublishContent, useUpdateContent,
 } from '@/core/queries'
 import { renderMarkdown } from '@/core/markdown'
+import { currentUser } from '@/core/auth'
 import { t } from '@/core/i18n'
 import Drawer from '@/components/overlays/Drawer.vue'
+import ReviewShareModal from '@/components/review/ReviewShareModal.vue'
+import SocialPublishModal from '@/components/review/SocialPublishModal.vue'
 import type { Content, ContentKind, ContentRevision, ContentStatus } from '@/mock/db'
 
 const props = defineProps<{ id: string }>()
 const router = useRouter()
-const { can } = usePermission()
+const { can, authRequired } = usePermission()
 const { data: brand } = useBrand()
+const { data: platforms } = usePlatforms()
 
 const canWrite = computed(() => can('content.write'))
 const canPublish = computed(() => can('content.publish'))
 const canDelete = computed(() => can('content.delete'))
+// Review Hub is an Agency/Enterprise feature. Demo mode (auth off) keeps the
+// share action available so the flow can be exercised without a paid plan.
+const planAllowsReview = computed(() =>
+  ['agency', 'business', 'enterprise'].includes((currentUser.value?.plan ?? '').toLowerCase()),
+)
+const canReview = computed(() => canPublish.value && (!authRequired.value || planAllowsReview.value))
+const planAllowsSocial = computed(() =>
+  ['agency', 'business', 'enterprise'].includes((currentUser.value?.plan ?? '').toLowerCase()),
+)
+const canSocial = computed(() => canPublish.value && (!authRequired.value || planAllowsSocial.value))
+const metaConnected = computed(() =>
+  Boolean(platforms.value?.some((platform) => platform.id === 'meta' && platform.status === 'connected' && platform.hasToken !== false)),
+)
 
 const itemQ = useContentItem(computed(() => props.id))
 const revisionsQ = useContentRevisions(computed(() => props.id))
@@ -85,6 +102,8 @@ const inspectorTab = ref<'all' | 'general' | 'seo'>('all')
 const tagDraft = ref('')
 const moreOpen = ref(false)
 const heroBroken = ref(false)
+const shareOpen = ref(false)
+const socialOpen = ref(false)
 
 const dirty = computed(() => Boolean(draft.value) && JSON.stringify(draft.value) !== baseline.value)
 const content = computed<Content | null>(() => itemQ.data.value ?? null)
@@ -269,6 +288,12 @@ async function ensureSaved(): Promise<boolean> {
   if (conflict.value) return false
   if (dirty.value) return save(undefined, true)
   return true
+}
+
+async function openShare(): Promise<void> {
+  if (!canReview.value) return
+  if (!(await ensureSaved())) return
+  shareOpen.value = true
 }
 
 function reloadLatest(): void {
@@ -523,6 +548,14 @@ function formatStamp(stamp: string): string {
       </div>
 
       <div class="studio-cmd-actions">
+        <button v-if="canReview" type="button" class="studio-icon-btn" :title="t('studio.shareReview')" data-testid="studio-share-review" @click="openShare">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><path d="m8.59 13.51 6.83 3.98" /><path d="m15.41 6.51-6.82 3.98" /></svg>
+          <span class="studio-btn-label">{{ t('studio.shareReview') }}</span>
+        </button>
+        <button v-if="canSocial" type="button" class="studio-icon-btn" :title="metaConnected ? t('studio.publishSocial') : t('studio.connectMetaFirst')" :disabled="!metaConnected" data-testid="studio-publish-social" @click="socialOpen = true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7" /><path d="M16 6l-4-4-4 4" /><path d="M12 2v14" /></svg>
+          <span class="studio-btn-label">{{ t('studio.publishSocial') }}</span>
+        </button>
         <button type="button" class="studio-icon-btn" :title="t('studio.revisions')" @click="revisionsOpen = !revisionsOpen">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
           <span class="studio-btn-label">{{ t('studio.revisions') }}</span>
@@ -881,6 +914,15 @@ function formatStamp(stamp: string): string {
         </div>
       </div>
     </Drawer>
+
+    <ReviewShareModal v-if="canReview" v-model="shareOpen" :content-id="props.id" />
+    <SocialPublishModal
+      v-if="canSocial && content"
+      v-model="socialOpen"
+      :content-id="props.id"
+      :title="content.title"
+      :excerpt="content.excerpt"
+    />
   </div>
   <div v-else class="py-2 grid gap-2 justify-items-center in-[.deck.full]:justify-items-start">
     <p class="muted">Content not found</p>

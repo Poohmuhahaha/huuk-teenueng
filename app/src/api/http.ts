@@ -11,6 +11,8 @@ import type { BrandImageKind } from '@/core/images'
 import type {
   Api, OptionList, AuthResult, ImportResult, OauthStatus, OauthStart, OauthPending, AccountInfo,
   ContentDraft, ContentPatchInput, CreatedAccount,
+  ReviewCommentInput, ReviewDecisionInput, ReviewLinkCreateOptions,
+  SocialPublishInput,
 } from './contract'
 import { activeWorkspaceId } from '@/core/workspace'
 import {
@@ -48,6 +50,64 @@ export function isAuthError(error: unknown): boolean {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000
+
+const ReviewDecisionSchema = z.union([z.literal('approved'), z.literal('changes_requested')])
+const ReviewCommentSchema = z.object({
+  id: z.string(),
+  authorName: z.string(),
+  body: z.string(),
+  createdAt: z.string(),
+})
+const ReviewLinkCreatedSchema = z.object({
+  id: z.string(),
+  token: z.string(),
+  url: z.string(),
+  createdAt: z.string(),
+  expiresAt: z.string(),
+  allowDownload: z.boolean(),
+})
+const ReviewLinkSummarySchema = z.object({
+  id: z.string(),
+  createdAt: z.string(),
+  expiresAt: z.string(),
+  revoked: z.boolean(),
+  allowDownload: z.boolean(),
+  commentCount: z.number(),
+  decision: ReviewDecisionSchema.nullable(),
+})
+const PublicReviewSchema = z.object({
+  content: z.object({
+    id: z.string(),
+    title: z.string(),
+    excerpt: z.string(),
+    body: z.string(),
+    kind: z.enum(['article', 'page', 'note']),
+    heroImageUrl: z.string(),
+    version: z.number(),
+    updatedAt: z.string(),
+    author: z.string(),
+  }),
+  workspaceName: z.string(),
+  expiresAt: z.string(),
+  allowDownload: z.boolean(),
+  decision: ReviewDecisionSchema.nullable(),
+  decisionNote: z.string(),
+  decidedAt: z.string().nullable(),
+  comments: z.array(ReviewCommentSchema),
+})
+const ReviewCommentResultSchema = z.object({ comment: ReviewCommentSchema })
+const SocialPublishResultSchema = z.object({
+  platform: z.string(),
+  externalId: z.string(),
+  url: z.string(),
+  publishedAt: z.string(),
+})
+
+const ReviewDecisionResultSchema = z.object({
+  decision: ReviewDecisionSchema,
+  decisionNote: z.string(),
+  decidedAt: z.string(),
+})
 
 interface RequestOptions<T = unknown> {
   /** Keep the session even on 401 (login, wrong old password). */
@@ -172,7 +232,7 @@ export const removeRole = (name: string): Promise<SetupConfig> =>
     validate: (d) => SetupConfigSchema.parse(d),
   })
 
-export const register = (v: { name: string; email: string; password: string }): Promise<AuthResult> =>
+export const register = (v: { name: string; username: string; email: string; password: string }): Promise<AuthResult> =>
   send('/api/auth/register', 'POST', v, { keepSessionOn401: true })
 
 export const login = (email: string, password: string): Promise<AuthResult> =>
@@ -197,6 +257,11 @@ export const listAccounts = (): Promise<AccountInfo[]> => req('/api/auth/account
 
 export const deleteAccount = (email: string): Promise<{ ok: boolean }> =>
   send(`/api/auth/accounts/${encodeURIComponent(email)}`, 'DELETE')
+
+export const resetAccountPassword = (
+  email: string,
+): Promise<{ ok: boolean; temporaryPassword: string }> =>
+  send(`/api/auth/accounts/${encodeURIComponent(email)}/reset-password`, 'POST', {})
 
 export const logoutAll = (): Promise<{ ok: boolean }> =>
   send('/api/auth/logout-all', 'POST', undefined, { keepSessionOn401: true })
@@ -367,6 +432,7 @@ export const syncPlatform = (id: PlatformId): Promise<PlatformConnection> =>
 
 export const createAccount = (v: {
   name: string
+  username?: string
   email: string
   role: string
   password?: string
@@ -422,10 +488,61 @@ export const listPublicContent = (): Promise<ContentSummary[]> => req('/api/publ
 export const getPublicContent = (slug: string): Promise<PublicContent> =>
   req(`/api/public/content/${encodeURIComponent(slug)}`)
 
+export const createReviewLink = (
+  contentId: string,
+  opts: ReviewLinkCreateOptions = {},
+): Promise<z.infer<typeof ReviewLinkCreatedSchema>> =>
+  send(`/api/content/${encodeURIComponent(contentId)}/review-links`, 'POST', opts, {
+    schema: ReviewLinkCreatedSchema,
+  })
+
+export const listReviewLinks = (contentId: string): Promise<z.infer<typeof ReviewLinkSummarySchema>[]> =>
+  req(`/api/content/${encodeURIComponent(contentId)}/review-links`, {}, {
+    schema: z.array(ReviewLinkSummarySchema),
+  })
+
+export const revokeReviewLink = (id: string): Promise<{ ok: boolean }> =>
+  send(`/api/review-links/${encodeURIComponent(id)}`, 'DELETE')
+
+export const publishContentSocial = (
+  contentId: string,
+  input: SocialPublishInput,
+): Promise<z.infer<typeof SocialPublishResultSchema>> =>
+  send(`/api/content/${encodeURIComponent(contentId)}/social-publish`, 'POST', input, {
+    schema: SocialPublishResultSchema,
+  })
+
+// Public review endpoints take the token in a header, not the URL, so proxy
+// access logs cannot be replayed as review links.
+const reviewHeaders = (token: string): Record<string, string> => ({ 'X-Review-Token': token })
+
+export const getPublicReview = (token: string): Promise<z.infer<typeof PublicReviewSchema>> =>
+  req('/api/public/reviews', { headers: reviewHeaders(token) }, { schema: PublicReviewSchema })
+
+export const addReviewComment = (
+  token: string,
+  input: ReviewCommentInput,
+): Promise<z.infer<typeof ReviewCommentResultSchema>> =>
+  req('/api/public/reviews/comments', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    headers: reviewHeaders(token),
+  }, { schema: ReviewCommentResultSchema })
+
+export const submitReviewDecision = (
+  token: string,
+  input: ReviewDecisionInput,
+): Promise<z.infer<typeof ReviewDecisionResultSchema>> =>
+  req('/api/public/reviews/decision', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    headers: reviewHeaders(token),
+  }, { schema: ReviewDecisionResultSchema })
+
 // Compile-time proof that this module implements the full contract.
 const _api: Api = {
   listPosts, getSetup, saveSetup, addOption, addUser, removeUser, addRole, removeRole,
-  register, login, changePassword, updateProfile, setPlan, me, logout, listAccounts, deleteAccount, logoutAll,
+  register, login, changePassword, updateProfile, setPlan, me, logout, listAccounts, deleteAccount, resetAccountPassword, logoutAll,
   lockPost, unlockPost, updatePost, addPost, deletePost,
   listIdeas, addIdea, toggleIdea, promoteIdea,
   listTags, addTag,
@@ -442,5 +559,7 @@ const _api: Api = {
   listContent, getContent, createContent, updateContent, publishContent, unpublishContent,
   scheduleContent, deleteContent, duplicateContent, listContentRevisions, getContentRevision,
   restoreContentRevision, listPublicContent, getPublicContent,
+  publishContentSocial,
+  createReviewLink, listReviewLinks, revokeReviewLink, getPublicReview, addReviewComment, submitReviewDecision,
 }
 void _api

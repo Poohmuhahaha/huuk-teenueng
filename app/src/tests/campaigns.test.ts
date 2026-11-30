@@ -65,11 +65,17 @@ describe('campaigns (mock parity)', () => {
     await logout()
     await expect(api.createCampaign({ name: 'Anon' })).rejects.toThrow()
 
-    // Viewer can read but not write.
+    // Viewer can read but not write. Create the account as the owner; public
+    // registration must not be able to claim a staff-directory name.
     await login('owner@studio.local', 'demo1234')
-    await api.addUser('Viewer Campaign', 'Viewer').catch(() => undefined)
+    await api.createAccount({
+      name: 'Viewer Campaign',
+      email: 'viewer-camp@test.local',
+      role: 'Viewer',
+      password: 'longpassword12',
+    }).catch(() => undefined)
     await logout()
-    await api.register({ name: 'Viewer Campaign', email: 'viewer-camp@test.local', password: 'longpassword12' })
+    await login('viewer-camp@test.local', 'longpassword12')
     await expect(api.createCampaign({ name: 'Viewer Campaign' })).rejects.toThrow(/campaigns.write/)
     await logout()
 

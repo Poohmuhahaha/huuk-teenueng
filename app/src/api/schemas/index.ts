@@ -36,6 +36,7 @@ void _checkApiErrorResponse
 export const UserSchema = z.object({
   name: z.string(),
   role: z.string(),
+  username: z.string().nullable(),
 })
 const _checkUser: AssertEqual<z.infer<typeof UserSchema>, User> = true
 void _checkUser

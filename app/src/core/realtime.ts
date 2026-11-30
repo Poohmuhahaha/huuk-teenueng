@@ -5,6 +5,7 @@
 // another tab/device changes something, so views stay live without polling.
 import { onBeforeUnmount, onMounted } from 'vue'
 import { useQueryClient } from '@tanstack/vue-query'
+import { usingMock } from '@/api'
 import { BASE } from '@/api/client'
 
 export function useRealtimeUpdates(): void {
@@ -22,7 +23,8 @@ export function useRealtimeUpdates(): void {
   }
 
   function connect(): void {
-    if (typeof EventSource === 'undefined') return
+    // The in-memory mock has no SSE endpoint; connecting would only log a 404.
+    if (usingMock || typeof EventSource === 'undefined') return
     source = new EventSource(`${BASE}/api/events`, { withCredentials: true })
 
     source.addEventListener('revision', (event) => {

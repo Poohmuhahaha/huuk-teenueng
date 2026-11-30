@@ -30,8 +30,8 @@ function formatStamp(stamp: string | null | undefined): string {
     <header class="flex justify-between items-center gap-3 mb-6">
       <RouterLink class="font-bold no-underline text-inherit" to="/">Huuk <span class="text-muted">· Studio</span></RouterLink>
       <nav class="flex gap-1.5">
-        <RouterLink class="btn" to="/read">{{ t('read.all') }}</RouterLink>
-        <RouterLink class="btn" to="/">{{ t('read.back') }}</RouterLink>
+        <RouterLink class="btn w-auto" to="/read">{{ t('read.all') }}</RouterLink>
+        <RouterLink class="btn w-auto" to="/">{{ t('read.back') }}</RouterLink>
       </nav>
     </header>
 

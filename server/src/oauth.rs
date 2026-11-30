@@ -510,7 +510,11 @@ pub async fn callback(
             }
         }
         Outcome::Failed(reason) => {
-            tracing::warn!(platform = p.id, reason = %reason, "oauth callback failed");
+            tracing::warn!(
+                platform = p.id,
+                reason = %redact_secrets(&reason),
+                "oauth callback failed"
+            );
             let message = user_facing_reason(&reason);
             return Ok(redirect_to_frontend(
                 &oauth.frontend_url,
@@ -543,7 +547,11 @@ fn spawn_live_refresh(state: &AppState, provider: &Provider, workspace_id: &str)
     let workspace_id = workspace_id.to_string();
     tokio::spawn(async move {
         if let Err(error) = crate::live::refresh_workspace(&state, &workspace_id).await {
-            tracing::warn!(workspace = %workspace_id, %error, "initial live refresh failed");
+            tracing::warn!(
+                workspace = %workspace_id,
+                error = %redact_secrets(&error),
+                "initial live refresh failed"
+            );
         }
     });
 }
@@ -674,22 +682,23 @@ async fn meta_pages(
     edge: &str,
     fields: &str,
 ) -> Result<Vec<Value>, String> {
-    let body: Value = oauth
+    let response = oauth
         .client
         .get(format!("{}{edge}", oauth.graph_base))
         .query(&[("fields", fields), ("access_token", access_token)])
         .send()
         .await
-        .map_err(|e| format!("account request failed: {e}"))?
+        .map_err(|_| "account request failed".to_string())?;
+    let status = response.status();
+    let body: Value = response
         .json()
         .await
-        .map_err(|e| format!("account response was not JSON: {e}"))?;
-    if let Some(err) = body.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown Meta error");
-        return Err(format!("meta error: {msg}"));
+        .map_err(|_| format!("account response was not JSON (HTTP {status})"))?;
+    if body.get("error").is_some() {
+        return Err(format!(
+            "meta error: {}",
+            provider_failure(status, &body, "unknown Meta error")
+        ));
     }
     Ok(body
         .get("data")
@@ -750,14 +759,167 @@ async fn diagnose_meta_account(oauth: &OauthSettings, access_token: &str) {
     );
 }
 
+const MAX_ERROR_TEXT: usize = 500;
+const GENERIC_OAUTH_FAILURE: &str = "connection failed — try again or check server logs";
+const SECRET_FIELDS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "code",
+];
+const KNOWN_OAUTH_FAILURES: &[&str] = &[
+    "missing authorization code",
+    "OAuth is disabled: provider credentials are not configured",
+    "Meta did not return a Page access token — make sure the login is an admin of the Page",
+    "no YouTube channel on this account",
+    "no TikTok user in response",
+    "missing page id",
+];
+
+fn is_field_boundary(byte: u8) -> bool {
+    !(byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn find_secret_field(input: &str) -> Option<(usize, usize, bool)> {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let original = input.as_bytes();
+    let mut best: Option<(usize, usize, bool)> = None;
+    for field in SECRET_FIELDS {
+        let mut from = 0;
+        while let Some(position) = lower[from..].find(field) {
+            let start = from + position;
+            let end = start + field.len();
+            let before_ok = start == 0 || is_field_boundary(bytes[start - 1]);
+            let after_ok = end == bytes.len() || is_field_boundary(bytes[end]);
+            let earlier = match best {
+                Some((current, _, _)) => start < current,
+                None => true,
+            };
+            if before_ok && after_ok && earlier {
+                let quoted = start > 0 && matches!(original[start - 1], b'"' | b'\'');
+                best = Some((start, end, quoted));
+                break;
+            }
+            from = end;
+        }
+    }
+    best
+}
+
+/// Removes the values of token-bearing fields from provider error text in JSON
+/// or query/form style (`"access_token":"…"`, `access_token=…`) and truncates
+/// the result so an error cannot become an unbounded log/redirect payload.
+pub(crate) fn redact_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_ERROR_TEXT));
+    let mut rest = input;
+    while let Some((start, key_end, quoted_key)) = find_secret_field(rest) {
+        let bytes = rest.as_bytes();
+        let mut i = key_end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || !matches!(bytes[i], b':' | b'=') {
+            out.push_str(&rest[..key_end]);
+            rest = &rest[key_end..];
+            continue;
+        }
+        let separator = bytes[i];
+        let is_code = rest[start..key_end].eq_ignore_ascii_case("code");
+        if is_code && !quoted_key && separator != b'=' {
+            out.push_str(&rest[..key_end]);
+            rest = &rest[key_end..];
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let quote = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            Some(quote)
+        } else {
+            None
+        };
+        let mut value_end = bytes.len();
+        let mut j = i;
+        while j < bytes.len() {
+            let byte = bytes[j];
+            match quote {
+                Some(quote) => {
+                    if byte == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if byte == quote {
+                        value_end = j;
+                        break;
+                    }
+                }
+                None => {
+                    if matches!(
+                        byte,
+                        b'&' | b',' | b'}' | b']' | b'"' | b'\'' | b'\n' | b'\r' | b' ' | b'\t'
+                    ) {
+                        value_end = j;
+                        break;
+                    }
+                }
+            }
+            j += 1;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("[redacted]");
+        rest = &rest[value_end..];
+    }
+    out.push_str(rest);
+    truncate(&out, MAX_ERROR_TEXT)
+}
+
+fn provider_error_message(body: &Value) -> Option<&str> {
+    if let Some(error) = body.get("error") {
+        if let Some(message) = error.get("message").and_then(Value::as_str) {
+            return Some(message);
+        }
+        if let Some(message) = error.as_str() {
+            return Some(message);
+        }
+        if let Some(message) = error.get("error_description").and_then(Value::as_str) {
+            return Some(message);
+        }
+    }
+    ["error_description", "message", "detail"]
+        .iter()
+        .find_map(|key| body.get(*key).and_then(Value::as_str))
+}
+
+fn provider_failure(status: reqwest::StatusCode, body: &Value, fallback: &str) -> String {
+    let detail = provider_error_message(body)
+        .map(redact_secrets)
+        .unwrap_or_else(|| fallback.to_string());
+    format!("HTTP {status}: {detail}")
+}
+
 /// Turns internal OAuth failure reasons into actionable guidance for the app
-/// banner. The raw reason stays in the server logs; this is what the user
-/// sees after `Connection failed:`.
+/// banner. Provider bodies never reach the user: known internal failures pass
+/// through, everything else becomes a generic retry message.
 fn user_facing_reason(reason: &str) -> String {
-    if reason.contains("no Facebook page found") {
+    let clean = redact_secrets(reason);
+    if clean.contains("no Facebook page found") {
         return "no Facebook Page found on this account — create one at facebook.com/pages/create (or sign in with an account that manages one), tick the Page on the Meta consent screen, then reconnect".into();
     }
-    reason.to_string()
+    if KNOWN_OAUTH_FAILURES.iter().any(|known| clean == *known) {
+        return clean;
+    }
+    GENERIC_OAUTH_FAILURE.into()
 }
 
 fn redirect_to_frontend(frontend_url: &str, query: &str) -> Redirect {
@@ -867,7 +1029,7 @@ pub(crate) async fn exchange_long_lived(
     short_token: &str,
 ) -> Result<(String, Option<i64>), String> {
     let (client_id, client_secret) = oauth.credentials(p).ok_or("provider not configured")?;
-    let res = oauth
+    let response = oauth
         .http()
         .get(token_endpoint(p, oauth))
         .query(&[
@@ -878,23 +1040,28 @@ pub(crate) async fn exchange_long_lived(
         ])
         .send()
         .await
-        .map_err(|e| format!("long-lived exchange failed: {e}"))?;
-    let status = res.status();
-    let body: Value = res
+        .map_err(|_| "long-lived exchange failed".to_string())?;
+    let status = response.status();
+    let body: Value = response
         .json()
         .await
-        .map_err(|e| format!("long-lived exchange was not JSON ({status}): {e}"))?;
-    if let Some(err) = body.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown Meta error");
-        return Err(format!("long-lived exchange error: {msg}"));
+        .map_err(|_| format!("long-lived exchange failed (HTTP {status})"))?;
+    if body.get("error").is_some() {
+        return Err(format!(
+            "long-lived exchange failed ({})",
+            provider_failure(status, &body, "unknown Meta error")
+        ));
     }
     let token = body
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("no access_token in long-lived exchange: {body}"))?
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "long-lived exchange failed ({})",
+                provider_failure(status, &body, "no access_token in response")
+            )
+        })?
         .to_string();
     Ok((token, body.get("expires_in").and_then(Value::as_i64)))
 }
@@ -911,23 +1078,24 @@ pub async fn fetch_page_token(
     if page_id.trim().is_empty() {
         return Err("missing page id".into());
     }
-    let body: Value = oauth
+    let response = oauth
         .http()
         .get(format!("{}/{}", oauth.graph_base, page_id))
         .query(&[("fields", "access_token")])
         .query(&[("access_token", user_token)])
         .send()
         .await
-        .map_err(|e| format!("page token request failed: {e}"))?
+        .map_err(|_| "page token request failed".to_string())?;
+    let status = response.status();
+    let body: Value = response
         .json()
         .await
-        .map_err(|e| format!("page token response was not JSON: {e}"))?;
-    if let Some(err) = body.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown Meta error");
-        return Err(format!("page token error: {msg}"));
+        .map_err(|_| format!("page token response was not JSON (HTTP {status})"))?;
+    if body.get("error").is_some() {
+        return Err(format!(
+            "page token error: {}",
+            provider_failure(status, &body, "unknown Meta error")
+        ));
     }
     body.get("access_token")
         .and_then(Value::as_str)
@@ -971,24 +1139,30 @@ async fn exchange_code(
             ("grant_type", "authorization_code"),
         ],
     };
-    let res = oauth
+    let response = oauth
         .client
         .post(token_endpoint(p, oauth))
         .header("Accept", "application/json")
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("token request failed: {e}"))?;
-    let status = res.status();
-    let body: Value = res
+        .map_err(|_| "token request failed".to_string())?;
+    let status = response.status();
+    let body: Value = response
         .json()
         .await
-        .map_err(|e| format!("token response was not JSON ({status}): {e}"))?;
+        .map_err(|_| format!("token exchange failed (HTTP {status})"))?;
     let short = body
         .get("access_token")
         .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| format!("no access_token in response: {body}"))?;
+        .ok_or_else(|| {
+            format!(
+                "token exchange failed ({})",
+                provider_failure(status, &body, "no access_token in response")
+            )
+        })?;
     let expires = body.get("expires_in").and_then(Value::as_i64);
 
     // Meta: trade the short-lived token for a long-lived one. Failure is not
@@ -997,7 +1171,10 @@ async fn exchange_code(
         match exchange_long_lived(p, oauth, &short).await {
             Ok((long, long_expires)) => return Ok((long, long_expires.or(expires))),
             Err(error) => {
-                tracing::warn!(%error, "long-lived token exchange failed; using the short-lived token");
+                tracing::warn!(
+                    error = %redact_secrets(&error),
+                    "long-lived token exchange failed; using the short-lived token"
+                );
             }
         }
     }
@@ -1058,7 +1235,7 @@ async fn fetch_accounts(
                     Err(e) => {
                         tracing::info!(
                             edge = "/me/assigned_pages",
-                            error = %e,
+                            error = %redact_secrets(&e),
                             "assigned_pages fallback unavailable"
                         );
                         Vec::new()
@@ -1079,17 +1256,25 @@ async fn fetch_accounts(
             Ok(accounts)
         }
         "youtube" => {
-            let body: Value = oauth
+            let response = oauth
                 .client
                 .get("https://www.googleapis.com/youtube/v3/channels")
                 .query(&[("part", "snippet"), ("mine", "true")])
                 .bearer_auth(access_token)
                 .send()
                 .await
-                .map_err(|e| format!("account request failed: {e}"))?
+                .map_err(|_| "account request failed".to_string())?;
+            let status = response.status();
+            let body: Value = response
                 .json()
                 .await
-                .map_err(|e| format!("account response was not JSON: {e}"))?;
+                .map_err(|_| format!("account response was not JSON (HTTP {status})"))?;
+            if body.get("error").is_some() {
+                return Err(format!(
+                    "account error: {}",
+                    provider_failure(status, &body, "unknown YouTube error")
+                ));
+            }
             let item = body
                 .get("items")
                 .and_then(Value::as_array)
@@ -1113,17 +1298,25 @@ async fn fetch_accounts(
             }])
         }
         _ => {
-            let body: Value = oauth
+            let response = oauth
                 .client
                 .get("https://open.tiktokapis.com/v2/user/info/")
                 .query(&[("fields", "open_id,display_name,username")])
                 .bearer_auth(access_token)
                 .send()
                 .await
-                .map_err(|e| format!("account request failed: {e}"))?
+                .map_err(|_| "account request failed".to_string())?;
+            let status = response.status();
+            let body: Value = response
                 .json()
                 .await
-                .map_err(|e| format!("account response was not JSON: {e}"))?;
+                .map_err(|_| format!("account response was not JSON (HTTP {status})"))?;
+            if body.get("error").is_some() {
+                return Err(format!(
+                    "account error: {}",
+                    provider_failure(status, &body, "unknown TikTok error")
+                ));
+            }
             let user = body
                 .get("data")
                 .and_then(|d| d.get("user"))
@@ -1176,7 +1369,12 @@ async fn store_page_token(
             tracing::info!(workspace = %workspace_id, page = %page_id, "page access token stored");
         }
         Err(error) => {
-            tracing::warn!(workspace = %workspace_id, page = %page_id, %error, "page access token fetch failed");
+            tracing::warn!(
+                workspace = %workspace_id,
+                page = %page_id,
+                error = %redact_secrets(&error),
+                "page access token fetch failed"
+            );
         }
     }
 }
@@ -1614,8 +1812,98 @@ mod tests {
         assert!(page.contains("facebook.com/pages/create"), "{page}");
         assert!(page.contains("reconnect"), "{page}");
 
-        // unknown provider errors pass through unchanged
         let other = user_facing_reason("token request failed: boom");
-        assert_eq!(other, "token request failed: boom");
+        assert_eq!(other, GENERIC_OAUTH_FAILURE);
+    }
+
+    #[test]
+    fn secret_fields_are_redacted_in_json_and_form_text() {
+        let json = r#"{"error":{"message":"bad"},"access_token":"tok-live","refresh_token":"ref-live","id_token":"id-live","client_secret":"sec-live","code":"auth-code-123"}"#;
+        let redacted = redact_secrets(json);
+        for secret in [
+            "tok-live",
+            "ref-live",
+            "id-live",
+            "sec-live",
+            "auth-code-123",
+        ] {
+            assert!(!redacted.contains(secret), "{redacted}");
+        }
+        assert!(redacted.contains("[redacted]"), "{redacted}");
+
+        let form = "access_token=tok-live&refresh_token=ref-live&id_token=id-live&client_secret=sec-live&code=auth-code-123&state=ok";
+        let redacted = redact_secrets(form);
+        for secret in [
+            "tok-live",
+            "ref-live",
+            "id-live",
+            "sec-live",
+            "auth-code-123",
+        ] {
+            assert!(!redacted.contains(secret), "{redacted}");
+        }
+        assert!(redacted.contains("state=ok"), "{redacted}");
+
+        let long = "x".repeat(MAX_ERROR_TEXT + 100);
+        assert_eq!(redact_secrets(&long).chars().count(), MAX_ERROR_TEXT);
+    }
+
+    #[test]
+    fn prose_error_codes_survive_redaction() {
+        let text = redact_secrets("provider error code: 190 (OAuthException)");
+        assert!(text.contains("190"), "{text}");
+    }
+
+    #[test]
+    fn unknown_errors_become_generic_user_messages() {
+        let message = user_facing_reason("raw provider body: {\"nonsense\":true}");
+        assert_eq!(message, GENERIC_OAUTH_FAILURE);
+    }
+
+    #[test]
+    fn user_facing_reason_never_echoes_tokens() {
+        let reason = r#"token exchange failed (HTTP 400): {"error":{"message":"bad"},"access_token":"super-secret","refresh_token":"refresh-secret"}"#;
+        let message = user_facing_reason(reason);
+        assert_eq!(message, GENERIC_OAUTH_FAILURE);
+        assert!(!message.contains("super-secret"), "{message}");
+        assert!(!message.contains("refresh-secret"), "{message}");
+        assert!(!message.contains("access_token"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn exchange_code_does_not_echo_the_provider_body() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/oauth/access_token",
+            post(|| async {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": "invalid authorization code",
+                            "access_token": "leaky-token",
+                            "refresh_token": "leaky-refresh"
+                        },
+                        "client_secret": "leaky-secret"
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut oauth = OauthSettings::from_env();
+        oauth.set_graph_base(&format!("http://{addr}"));
+        oauth.set_credentials("meta", "app-id", "app-secret");
+        let error = exchange_code(provider("meta").unwrap(), &oauth, "the-code")
+            .await
+            .unwrap_err();
+        assert!(error.contains("400"), "{error}");
+        assert!(error.contains("invalid authorization code"), "{error}");
+        for leak in ["leaky-token", "leaky-refresh", "leaky-secret"] {
+            assert!(!error.contains(leak), "{error}");
+        }
     }
 }

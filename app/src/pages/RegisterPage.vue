@@ -12,8 +12,10 @@ const router = useRouter()
 const { data: setup } = useSetup()
 
 const name = ref('')
+const username = ref('')
 const email = ref('')
 const password = ref('')
+const confirmPassword = ref('')
 const busy = ref(false)
 const error = ref('')
 const form = ref<HTMLFormElement | null>(null)
@@ -79,9 +81,19 @@ onMounted(() => {
 async function submit(): Promise<void> {
   if (busy.value) return
   error.value = ''
+  if (password.value !== confirmPassword.value) {
+    error.value = t('auth.passwordMismatch')
+    mobileSheetOpen.value = true
+    return
+  }
   busy.value = true
   try {
-    await register({ name: name.value.trim(), email: email.value.trim(), password: password.value })
+    await register({
+      name: name.value.trim(),
+      username: username.value.trim(),
+      email: email.value.trim(),
+      password: password.value,
+    })
     await router.push('/plans')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -151,10 +163,18 @@ async function submit(): Promise<void> {
         <form v-else ref="form" @submit.prevent="submit">
           <label class="lbl" for="reg-name">{{ t('auth.name') }}</label>
           <input id="reg-name" v-model="name" class="field" type="text" autocomplete="name" required />
+          <label class="lbl" for="reg-username">{{ t('auth.username') }}</label>
+          <input id="reg-username" v-model="username" class="field" type="text" autocomplete="username"
+            required minlength="3" maxlength="30" pattern="[A-Za-z0-9._\-]+" :title="t('auth.usernameHint')" />
+          <p class="lp-field-hint">{{ t('auth.usernameHint') }}</p>
           <label class="lbl" for="reg-email">{{ t('auth.email') }}</label>
           <input id="reg-email" v-model="email" class="field" type="email" autocomplete="email" required />
           <label class="lbl" for="reg-password">{{ t('auth.password') }}<InfoTip :text="t('auth.passwordHint')" /></label>
           <input id="reg-password" v-model="password" class="field" type="password"
+            autocomplete="new-password" required minlength="12" />
+          <p class="lp-field-hint">{{ t('auth.passwordHint') }}</p>
+          <label class="lbl" for="reg-confirm-password">{{ t('auth.confirmPassword') }}</label>
+          <input id="reg-confirm-password" v-model="confirmPassword" class="field" type="password"
             autocomplete="new-password" required minlength="12" />
           <p v-if="error" class="autherr" role="alert">{{ error }}</p>
           <button type="submit" class="btn btn-primary lp-submit" :disabled="busy">

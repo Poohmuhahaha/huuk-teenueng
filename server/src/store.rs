@@ -36,6 +36,10 @@ pub const LOGIN_WINDOW_MIN: i64 = 15;
 pub const PASSWORD_MIN_CHARS: usize = 12;
 pub const PASSWORD_MAX_CHARS: usize = 256;
 
+/// Username length limits (stored lowercase, unique per deployment).
+pub const USERNAME_MIN_CHARS: usize = 3;
+pub const USERNAME_MAX_CHARS: usize = 30;
+
 /// Snapshot format version — bump when the persisted shape changes.
 /// v2 moved brand + connections into per-workspace containers.
 const SNAPSHOT_VERSION: u32 = 2;
@@ -51,7 +55,11 @@ pub const MAX_ACCOUNTS: usize = 20;
 /// does contain password hashes; keep it owner-readable only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
+    /// Display label. Duplicates are allowed; usernames are the identity.
     pub name: String,
+    /// Unique sign-in handle (lowercase). Backfilled for older snapshots.
+    #[serde(default)]
+    pub username: String,
     pub email: String,
     pub password_hash: String,
     /// SaaS package for this account ("free", "pro", "business").
@@ -65,6 +73,98 @@ pub struct Account {
 
 fn default_plan() -> String {
     "free".to_string()
+}
+
+/// Trims, lowercases and validates a chosen username. Errors are user-facing:
+/// they explain the allowed shape without leaking internals.
+pub fn normalize_username(raw: &str) -> Result<String, String> {
+    let value = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() < USERNAME_MIN_CHARS {
+        return Err(format!(
+            "username must be at least {USERNAME_MIN_CHARS} characters"
+        ));
+    }
+    if chars.len() > USERNAME_MAX_CHARS {
+        return Err(format!(
+            "username must be at most {USERNAME_MAX_CHARS} characters"
+        ));
+    }
+    let first = chars.first().copied().unwrap_or_default();
+    let last = chars.last().copied().unwrap_or_default();
+    if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+        return Err("username must start and end with a letter or number".into());
+    }
+    if !chars
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(
+            "username may only contain letters, numbers, dots, underscores and dashes".into(),
+        );
+    }
+    Ok(value)
+}
+
+/// Best-effort slug from a display name or email local part, used when the
+/// caller did not pick a username (OAuth, legacy snapshots, admin API).
+pub fn generated_username(raw: &str) -> String {
+    let mut out = String::new();
+    let mut previous_sep = false;
+    for c in raw
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+    {
+        let ch = if c.is_ascii_alphanumeric() { c } else { '-' };
+        if ch == '-' || ch == '.' || ch == '_' {
+            if out.is_empty() || previous_sep {
+                continue;
+            }
+            previous_sep = true;
+            out.push('-');
+        } else {
+            previous_sep = false;
+            out.push(ch);
+        }
+        if out.len() >= USERNAME_MAX_CHARS {
+            break;
+        }
+    }
+    let trimmed = out
+        .trim_matches(|c| matches!(c, '-' | '.' | '_'))
+        .to_string();
+    if trimmed.len() >= USERNAME_MIN_CHARS {
+        trimmed
+    } else {
+        "user".to_string()
+    }
+}
+
+/// Appends a numeric suffix until the candidate is unused. Inputs are already
+/// sanitized, so truncation stays on ASCII boundaries.
+fn unique_username_from(base: &str, taken: &HashSet<String>) -> String {
+    let base = if base.len() >= USERNAME_MIN_CHARS {
+        base.to_string()
+    } else {
+        "user".to_string()
+    };
+    if !taken.contains(&base) {
+        return base;
+    }
+    for n in 2..=9999u32 {
+        let suffix = format!("-{n}");
+        let keep = USERNAME_MAX_CHARS.saturating_sub(suffix.len()).max(1);
+        let stem = &base[..base.len().min(keep)];
+        let candidate = format!("{stem}{suffix}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    let suffix = format!("-{}", random_hex(4));
+    let keep = USERNAME_MAX_CHARS.saturating_sub(suffix.len()).max(1);
+    format!("{}{suffix}", &base[..base.len().min(keep)])
 }
 
 /// An active login session. The account is identified by email — display names
@@ -98,6 +198,8 @@ pub struct Store {
     pub content: Vec<Content>,
     /// Marketing campaigns (brief, schedule window, targets, linked content).
     pub campaigns: Vec<Campaign>,
+    /// Public review links (token hashes only) with client comments/decisions.
+    pub reviews: Vec<ReviewLink>,
     /// Owning workspace for each entity. Kept beside the model rows so the
     /// public DTOs stay unchanged while every tenant sees only its own data.
     pub post_workspace: HashMap<String, String>,
@@ -1043,6 +1145,9 @@ struct Snapshot {
     content: Vec<Content>,
     #[serde(default)]
     campaigns: Vec<Campaign>,
+    /// Review links + comments. Older snapshots load with no links.
+    #[serde(default)]
+    reviews: Vec<ReviewLink>,
     /// Per-entity workspace ownership (v2+; older snapshots backfill to the
     /// default workspace on load).
     #[serde(default)]
@@ -1338,6 +1443,9 @@ impl Store {
         let campaign_ids = owned(&self.campaign_workspace);
         self.campaigns.retain(|c| !campaign_ids.contains(&c.id));
         self.campaign_workspace.retain(|_, ws| ws != workspace_id);
+
+        // Review links carry their workspace binding directly.
+        self.reviews.retain(|r| r.workspace_id != workspace_id);
     }
 
     /// Backfills ownership for rows that predate the per-entity maps.
@@ -1476,6 +1584,151 @@ impl Store {
             .retain(|_, a| now - a.window_start <= Duration::minutes(LOGIN_WINDOW_MIN));
     }
 
+    /// Lowercase username → account email.
+    pub fn email_for_username(&self, username: &str) -> Option<String> {
+        let handle = username.trim().trim_start_matches('@').to_ascii_lowercase();
+        self.accounts
+            .values()
+            .find(|account| {
+                !account.username.is_empty() && account.username.eq_ignore_ascii_case(&handle)
+            })
+            .map(|account| account.email.clone())
+    }
+
+    /// Resolves an email **or** username to the account email.
+    pub fn email_for_login(&self, identifier: &str) -> Option<String> {
+        let value = identifier.trim();
+        if value.contains('@') {
+            let email = value.to_ascii_lowercase();
+            return self.accounts.contains_key(&email).then_some(email);
+        }
+        self.email_for_username(value)
+    }
+
+    /// A username derived from `preferred` that no other account holds.
+    pub fn unique_username(&self, preferred: &str, exclude_email: Option<&str>) -> String {
+        let taken: HashSet<String> = self
+            .accounts
+            .iter()
+            .filter(|(email, _)| Some(email.as_str()) != exclude_email)
+            .filter(|(_, account)| !account.username.is_empty())
+            .map(|(_, account)| account.username.to_ascii_lowercase())
+            .collect();
+        unique_username_from(&generated_username(preferred), &taken)
+    }
+
+    /// Directory entry linked to an account by username, with a legacy
+    /// name-match fallback for snapshots written before usernames existed.
+    pub fn directory_entry_for_account(&self, email: &str) -> Option<&User> {
+        let account = self.accounts.get(email)?;
+        if !account.username.is_empty() {
+            if let Some(entry) = self.setup.users.iter().find(|user| {
+                user.username
+                    .as_deref()
+                    .is_some_and(|handle| handle.eq_ignore_ascii_case(&account.username))
+            }) {
+                return Some(entry);
+            }
+        }
+        self.setup
+            .users
+            .iter()
+            .find(|user| user.name == account.name)
+    }
+
+    /// Role of the account behind an email; falls back to Viewer.
+    pub fn role_for_account(&self, email: &str) -> String {
+        self.directory_entry_for_account(email)
+            .map(|user| user.role.clone())
+            .unwrap_or_else(|| "Viewer".to_string())
+    }
+
+    /// Ensures every account has a unique username and a linked directory
+    /// entry. Idempotent; safe to run on every boot.
+    pub fn migrate_account_links(&mut self) {
+        // Deterministic order so a restart before the next persist regenerates
+        // the same handles.
+        let mut emails: Vec<String> = self.accounts.keys().cloned().collect();
+        emails.sort();
+
+        let mut taken: HashSet<String> = HashSet::new();
+        for email in &emails {
+            let Some(account) = self.accounts.get_mut(email) else {
+                continue;
+            };
+            match normalize_username(&account.username) {
+                Ok(value) if !taken.contains(&value) => {
+                    taken.insert(value.clone());
+                    account.username = value;
+                }
+                _ => {
+                    let seed = if account.name.trim().is_empty() {
+                        account.email.clone()
+                    } else {
+                        account.name.clone()
+                    };
+                    let candidate = unique_username_from(&generated_username(&seed), &taken);
+                    taken.insert(candidate.clone());
+                    account.username = candidate;
+                }
+            }
+        }
+
+        let accounts: Vec<(String, String)> = emails
+            .iter()
+            .filter_map(|email| {
+                self.accounts
+                    .get(email)
+                    .map(|account| (account.name.clone(), account.username.clone()))
+            })
+            .collect();
+        for (name, username) in accounts {
+            if let Some(index) = self.setup.users.iter().position(|user| {
+                user.username
+                    .as_deref()
+                    .is_some_and(|handle| handle.eq_ignore_ascii_case(&username))
+            }) {
+                self.setup.users[index].name = name;
+                continue;
+            }
+            if let Some(index) = self
+                .setup
+                .users
+                .iter()
+                .position(|user| user.username.is_none() && user.name == name)
+            {
+                self.setup.users[index].username = Some(username);
+                continue;
+            }
+            if !self
+                .setup
+                .users
+                .iter()
+                .any(|user| user.name == name && user.username.as_deref() == Some(&username))
+            {
+                self.setup.users.push(User {
+                    name,
+                    role: "Viewer".into(),
+                    username: Some(username),
+                });
+            }
+        }
+
+        // Directory handles that no longer belong to an account are stale.
+        let live: HashSet<String> = self
+            .accounts
+            .values()
+            .map(|account| account.username.to_ascii_lowercase())
+            .collect();
+        for user in &mut self.setup.users {
+            if let Some(handle) = user.username.clone() {
+                if !live.contains(&handle.to_ascii_lowercase()) {
+                    user.username = None;
+                }
+            }
+        }
+    }
+
     /// Serializes the durable portion of the store as pretty JSON.
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
         let snapshot = Snapshot {
@@ -1491,6 +1744,7 @@ impl Store {
             connections: None,
             content: self.content.clone(),
             campaigns: self.campaigns.clone(),
+            reviews: self.reviews.clone(),
             post_workspace: self.post_workspace.clone(),
             idea_workspace: self.idea_workspace.clone(),
             hashtag_workspace: self.hashtag_workspace.clone(),
@@ -1568,6 +1822,7 @@ impl Store {
         }
         store.content = snapshot.content;
         store.campaigns = snapshot.campaigns;
+        store.reviews = snapshot.reviews;
         store.post_workspace = snapshot.post_workspace;
         store.idea_workspace = snapshot.idea_workspace;
         store.hashtag_workspace = snapshot.hashtag_workspace;
@@ -1596,6 +1851,7 @@ impl Store {
             .into_iter()
             .map(|a| (a.email.clone(), a))
             .collect();
+        store.migrate_account_links();
         // Restore hashed sessions (expired ones are dropped).
         let now = Utc::now();
         store.sessions = snapshot
@@ -1737,16 +1993,41 @@ impl Store {
             // tried locally: client@studio.local / demo1234 (role Client).
             let name = "Studio Client".to_string();
             let email = "client@studio.local".to_string();
-            if !self.setup.users.iter().any(|u| u.name == name) {
+            let username = self
+                .accounts
+                .get(&email)
+                .map(|account| account.username.clone())
+                .filter(|handle| !handle.is_empty())
+                .unwrap_or_else(|| self.unique_username("client", Some(&email)));
+            if let Some(account) = self.accounts.get_mut(&email) {
+                if account.username.is_empty() {
+                    account.username = username.clone();
+                }
+            }
+            if let Some(user) = self
+                .setup
+                .users
+                .iter_mut()
+                .find(|user| user.username.is_none() && user.name == name)
+            {
+                user.username = Some(username.clone());
+            } else if !self
+                .setup
+                .users
+                .iter()
+                .any(|user| user.username.as_deref() == Some(username.as_str()))
+            {
                 self.setup.users.push(User {
                     name: name.clone(),
                     role: "Client".into(),
+                    username: Some(username.clone()),
                 });
             }
             self.accounts
                 .entry(email.clone())
                 .or_insert_with(|| Account {
                     name,
+                    username,
                     email,
                     password_hash: hash_password("demo1234"),
                     plan: default_plan(),
@@ -1778,11 +2059,18 @@ impl Store {
                 .get(&email)
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| email.split('@').next().unwrap_or("Admin").to_string());
+            let username = self
+                .accounts
+                .get(&email)
+                .map(|account| account.username.clone())
+                .filter(|handle| !handle.is_empty())
+                .unwrap_or_else(|| self.unique_username(&email, Some(&email)));
             let existing = self.accounts.contains_key(&email);
             self.accounts.insert(
                 email.clone(),
                 Account {
                     name: name.clone(),
+                    username: username.clone(),
                     email: email.clone(),
                     password_hash: hash_password(&password),
                     plan: default_plan(),
@@ -1795,10 +2083,24 @@ impl Store {
             if self.setup.owner.trim().is_empty() {
                 self.setup.owner = name.clone();
             }
-            if !self.setup.users.iter().any(|u| u.name == name) {
+            if let Some(user) = self
+                .setup
+                .users
+                .iter_mut()
+                .find(|user| user.username.as_deref() == Some(username.as_str()))
+            {
+                user.name = name;
+                user.role = "Owner".into();
+            } else if !self
+                .setup
+                .users
+                .iter()
+                .any(|user| user.name == name && user.username.is_none())
+            {
                 self.setup.users.push(User {
                     name,
                     role: "Owner".into(),
+                    username: Some(username),
                 });
             }
         }
@@ -1837,6 +2139,10 @@ impl Store {
                 );
             }
         }
+
+        // Snapshots written before usernames existed get deterministic handles
+        // and their directory entries are linked on every boot.
+        self.migrate_account_links();
     }
 
     pub fn seed() -> Self {
@@ -1861,10 +2167,12 @@ impl Store {
                     User {
                         name: "Studio Owner".into(),
                         role: "Owner".into(),
+                        username: Some("owner".into()),
                     },
                     User {
                         name: "Editor Earn".into(),
                         role: "Editor".into(),
+                        username: Some("editor".into()),
                     },
                 ],
                 auth_required: false,
@@ -2870,6 +3178,7 @@ impl Store {
             }],
             content: seed_content(),
             campaigns: seed_campaigns(),
+            reviews: Vec::new(),
             post_workspace: HashMap::new(),
             idea_workspace: HashMap::new(),
             hashtag_workspace: HashMap::new(),
@@ -2879,14 +3188,15 @@ impl Store {
             campaign_workspace: HashMap::new(),
             accounts: {
                 let mut accounts = HashMap::new();
-                for (name, email) in [
-                    ("Studio Owner", "owner@studio.local"),
-                    ("Editor Earn", "editor@studio.local"),
+                for (name, username, email) in [
+                    ("Studio Owner", "owner", "owner@studio.local"),
+                    ("Editor Earn", "editor", "editor@studio.local"),
                 ] {
                     accounts.insert(
                         email.to_string(),
                         Account {
                             name: name.into(),
+                            username: username.into(),
                             email: email.into(),
                             password_hash: hash_password("demo1234"),
                             plan: default_plan(),
@@ -2930,6 +3240,7 @@ impl Store {
         store.txns.clear();
         store.content.clear();
         store.campaigns.clear();
+        store.reviews.clear();
         store.post_workspace.clear();
         store.idea_workspace.clear();
         store.hashtag_workspace.clear();
