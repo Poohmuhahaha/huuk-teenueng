@@ -12,7 +12,6 @@ import type { PlatformId } from '@/core/platforms'
 import Drawer from '@/components/overlays/Drawer.vue'
 import WorkspaceSwitcher from '@/components/settings/WorkspaceSwitcher.vue'
 import SettingsPanel from '@/components/overlays/SettingsPanel.vue'
-import AccountPanel from '@/components/settings/AccountPanel.vue'
 import MainNavPicker from './MainNavPicker.vue'
 import Subnavbar from './Subnavbar.vue'
 import MonthToggle from '@/components/ui/MonthToggle.vue'
@@ -275,13 +274,13 @@ watch(
     <!-- Workspace Settings Sheet (Profile Toggle) -->
     <Drawer
       v-model="workspaceOpen"
-      title="Workspace"
-      side="bottom"
+      :title="t('settings.title')"
+      side="right"
+      width="min(820px, 100vw)"
     >
       <div class="workspace-panel settings-stack">
         <WorkspaceSwitcher />
         <SettingsPanel />
-        <AccountPanel />
       </div>
     </Drawer>
     <main class="main">

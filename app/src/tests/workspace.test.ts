@@ -133,6 +133,12 @@ describe('settings workspace in profile toggle', () => {
       await w.find('.avatar').trigger('click')
       await vi.waitFor(() => {
         expect(w.find('.workspace-panel .ws-trigger').exists()).toBe(true)
+        expect(w.find('.settings-tab').exists()).toBe(true)
+      }, { timeout: 8000 })
+      const accountTab = w.findAll('.settings-tab').find((tab) => tab.text().includes('Account'))
+      expect(accountTab).toBeTruthy()
+      await accountTab!.trigger('click')
+      await vi.waitFor(() => {
         expect(w.find('.workspace-panel #profile-name').exists()).toBe(true)
       }, { timeout: 8000 })
     } finally {
