@@ -22,7 +22,7 @@ const julyRows = (): typeof posts => posts.filter((p) => p.month === 7)
 
 /** Waits until permissions/setup loaded, so the plan actions are enabled. */
 async function waitForAddButton(w: ReturnType<typeof mountPlanner>) {
-  const button = w.find('.planner-empty .btn-primary')
+  const button = w.find('button[aria-label="Add new topic"]')
   await vi.waitFor(() => {
     expect(button.attributes('disabled')).toBeUndefined()
   }, { timeout: 8000 })

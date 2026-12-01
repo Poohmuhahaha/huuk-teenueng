@@ -596,7 +596,6 @@ const en: Record<string, string> = {
   'planner.deleteConfirm': 'Delete this row from the plan?',
   'planner.empty': 'No topics planned for this month yet. Create the first one and the calendar, Studio and reports stay in sync.',
   'planner.emptyTitle': 'Start your content month',
-  'planner.emptyAction': 'Add first topic',
   'planner.title': 'Monthly Planner {month}',
   'planner.heading': 'Monthly Planner',
   'common.tryAgain': 'Try again',

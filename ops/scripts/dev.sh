@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
 # One command to run the whole local stack.
 #
-#   npm run dev                     → Postgres + Rust API (:8787) + Vue (:5173), LAN-accessible
-#   npm run dev:local               → same stack, localhost only
-#   npm run dev:mock                → Vue only, in-memory mock data (no backend), LAN-accessible
-#   npm run app                     → Vue only, mock data, localhost
+#   bun dev                         → Postgres + Rust API + Vue
+#   bun run dev:local               → same stack, localhost only
+#   bun run dev:mock                → Vue only, in-memory mock data (no backend), LAN-accessible
+#   bun run app                     → Vue only, mock data, localhost
 #
 # Direct flags:
 #   --mock    frontend only, in-memory mock (no backend)
 #   --server  backend only
 #   --db      start deploy/docker-compose.dev.yml postgres, run migrations, wire DATABASE_URL
-#   --host    bind the API + Vite to 0.0.0.0 and use the LAN IP for VITE_API_URL/CORS
+#   --host    bind the API + Vite to 0.0.0.0 for LAN access
+#             (both pick the next free port and Vite proxies /api)
 #
-# Ctrl+C stops the API and Vite. The dev Postgres container keeps running (the
-# data volume is reused on the next run).
+# Ctrl+C stops the API and Vite. The dev Postgres container keeps running
+# (data volume is reused on the next run).
 set -euo pipefail
 set -m  # job control: each background job becomes its own process group
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PORT_WAS_SET=0
+if [[ -n "${PORT:-}" ]]; then PORT_WAS_SET=1; fi
 PORT="${PORT:-8787}"
+VITE_PORT_WAS_SET=0
+if [[ -n "${VITE_PORT:-}" ]]; then VITE_PORT_WAS_SET=1; fi
 VITE_PORT="${VITE_PORT:-5173}"
-HEALTH="http://localhost:${PORT}/api/health"
+HEALTH=""
 MODE="all"
 WITH_DB=0
 LAN=0
@@ -33,7 +38,7 @@ for arg in "$@"; do
     --db) WITH_DB=1 ;;
     --host) LAN=1 ;;
     -h|--help)
-      sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "unknown option: $arg (use --mock | --server | --db | --host)" >&2; exit 1 ;;
@@ -48,6 +53,8 @@ LAN_IP="${LAN_IP:-localhost}"
 
 SRV_PID=""
 APP_PID=""
+FRONTEND_REUSE=0
+BACKEND_REUSE=0
 # Kills a background job's whole process group (vite is a grandchild of bun, so a
 # plain kill of $! would leave it running).
 kill_tree() {
@@ -61,11 +68,103 @@ kill_tree() {
   kill -9 -- -"$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
 }
+port_busy() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn "sport = :${port}" 2>/dev/null | grep -q LISTEN
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null
+  fi
+}
+vite_running() {
+  local port="$1"
+  curl -sf "http://localhost:${port}/@vite/client" >/dev/null 2>&1 &&
+    curl -sf "http://localhost:${port}/" 2>/dev/null | grep -qi 'huuk'
+}
+huuk_backend_on() {
+  local port="$1"
+  curl -sf --max-time 1 "http://localhost:${port}/api/health" 2>/dev/null |
+    grep -q 'content-planner-server'
+}
+resolve_backend_port() {
+  if huuk_backend_on "$PORT"; then
+    BACKEND_REUSE=1
+    HEALTH="http://localhost:${PORT}/api/health"
+    return 0
+  fi
+  if [[ "$PORT_WAS_SET" == "1" ]]; then
+    if port_busy "$PORT"; then
+      echo "✖ backend : PORT=${PORT} is in use by another process" >&2
+      echo "  stop it or run: PORT=8788 bun dev" >&2
+      exit 1
+    fi
+    HEALTH="http://localhost:${PORT}/api/health"
+    return 0
+  fi
+  local candidate
+  for candidate in $(seq 8787 8799); do
+    if huuk_backend_on "$candidate"; then
+      PORT="$candidate"
+      BACKEND_REUSE=1
+      HEALTH="http://localhost:${PORT}/api/health"
+      return 0
+    fi
+  done
+  for candidate in $(seq 8787 8799); do
+    if ! port_busy "$candidate"; then
+      if [[ "$candidate" != "$PORT" ]]; then
+        echo "! backend  : port ${PORT} is in use — using ${candidate}" >&2
+      fi
+      PORT="$candidate"
+      HEALTH="http://localhost:${PORT}/api/health"
+      return 0
+    fi
+  done
+  echo "✖ backend  : no free port in 8787-8799" >&2
+  exit 1
+}
+resolve_vite_port() {
+  if vite_running "$VITE_PORT"; then
+    FRONTEND_REUSE=1
+    return 0
+  fi
+  if [[ "$VITE_PORT_WAS_SET" == "1" ]]; then
+    if port_busy "$VITE_PORT"; then
+      echo "✖ frontend : VITE_PORT=${VITE_PORT} is in use by another process" >&2
+      exit 1
+    fi
+    return 0
+  fi
+  local candidate
+  for candidate in $(seq 5173 5180); do
+    if vite_running "$candidate"; then
+      VITE_PORT="$candidate"
+      FRONTEND_REUSE=1
+      return 0
+    fi
+  done
+  for candidate in $(seq 5173 5180); do
+    if ! port_busy "$candidate"; then
+      if [[ "$candidate" != "$VITE_PORT" ]]; then
+        echo "! frontend : port ${VITE_PORT} is in use — using ${candidate}" >&2
+      fi
+      VITE_PORT="$candidate"
+      return 0
+    fi
+  done
+  echo "✖ frontend : no free Vite port in 5173-5180" >&2
+  exit 1
+}
 cleanup() {
   kill_tree "$APP_PID"
   kill_tree "$SRV_PID"
 }
 trap cleanup EXIT INT TERM HUP
+
+if [[ "$MODE" != "mock" ]]; then
+  resolve_backend_port
+fi
+resolve_vite_port
 
 # ---- local database (optional) ----
 if [[ "$WITH_DB" == "1" && "$MODE" != "mock" ]]; then
@@ -105,7 +204,7 @@ fi
 
 # ---- backend ----
 if [[ "$MODE" != "mock" ]]; then
-  if curl -sf "$HEALTH" >/dev/null 2>&1; then
+  if [[ "$BACKEND_REUSE" == "1" ]]; then
     echo "✔ backend  : already running on :${PORT} (reusing)"
     if [[ "$LAN" == "1" ]]; then
       echo "  note     : a reused backend keeps its old CORS list; restart it if LAN calls fail" >&2
@@ -152,22 +251,28 @@ if [[ "$MODE" != "mock" ]]; then
 fi
 
 if [[ "$MODE" == "server" ]]; then
-  echo "… backend only — Ctrl+C to stop"
-  wait "$SRV_PID"
+  if [[ -n "$SRV_PID" ]]; then
+    echo "… backend only — Ctrl+C to stop"
+    wait "$SRV_PID"
+  else
+    echo "… backend already running on :${PORT}"
+  fi
   exit 0
 fi
 
 # ---- frontend ----
 if [[ "$MODE" == "mock" ]]; then
   unset VITE_API_URL || true
+  unset VITE_API_PROXY || true
   echo "▶ frontend : mock data (no backend)"
 else
-  if [[ "$LAN" == "1" ]]; then
-    export VITE_API_URL="http://${LAN_IP}:${PORT}"
+  if [[ "$FRONTEND_REUSE" == "1" ]]; then
+    echo "▶ frontend : reusing the running Vite instance"
   else
-    export VITE_API_URL="http://localhost:${PORT}"
+    export VITE_API_URL="/"
+    export VITE_API_PROXY="http://127.0.0.1:${PORT}"
+    echo "▶ frontend : same-origin /api via Vite proxy → http://127.0.0.1:${PORT}"
   fi
-  echo "▶ frontend : connected to backend (VITE_API_URL=${VITE_API_URL})"
 fi
 echo "▶ frontend : http://localhost:${VITE_PORT}"
 if [[ "$LAN" == "1" ]]; then
@@ -175,10 +280,25 @@ if [[ "$LAN" == "1" ]]; then
 fi
 
 command -v bun >/dev/null 2>&1 || { echo "bun is required (https://bun.sh)"; exit 1; }
-if [[ "$LAN" == "1" ]]; then
-  ( cd "$ROOT/app" && exec bun run dev -- --host --port "$VITE_PORT" ) &
+if [[ "$FRONTEND_REUSE" == "1" ]]; then
+  echo "✔ frontend : already running on :${VITE_PORT} (reusing)"
+  if [[ "$LAN" == "1" ]]; then
+    echo "  note     : a reused Vite may not have been started with --host; restart it if LAN access fails" >&2
+  fi
 else
-  ( cd "$ROOT/app" && exec bun run dev -- --port "$VITE_PORT" ) &
+  if [[ "$LAN" == "1" ]]; then
+    ( cd "$ROOT/app" && exec bun run dev -- --host --port "$VITE_PORT" ) &
+  else
+    ( cd "$ROOT/app" && exec bun run dev -- --port "$VITE_PORT" ) &
+  fi
+  APP_PID=$!
 fi
-APP_PID=$!
-wait "$APP_PID"
+
+if [[ -n "$APP_PID" ]]; then
+  wait "$APP_PID"
+elif [[ -n "$SRV_PID" ]]; then
+  echo "… frontend was reused — Ctrl+C stops the backend started by this run"
+  wait "$SRV_PID"
+else
+  echo "… all dev services were already running"
+fi

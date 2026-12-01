@@ -237,3 +237,17 @@ async function submit(): Promise<void> {
     </aside>
   </div>
 </template>
+
+<style scoped>
+.loginpage .autherr {
+  margin: 12px 0 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #991b1b;
+  color: #fff;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+</style>

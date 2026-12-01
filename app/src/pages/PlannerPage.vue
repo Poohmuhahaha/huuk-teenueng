@@ -321,19 +321,15 @@ watch(
       <MasterTable v-else-if="(posts ?? []).length" :rows="posts ?? []" :selected-id="selectedId" @select="pick" />
       <div v-else class="planner-empty">
         <div class="planner-empty-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor"
-            stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="4.5" width="18" height="16" rx="2.5" />
-            <path d="M7.5 2.8v3.4M16.5 2.8v3.4M3 9h18" />
-            <path d="M9.2 14.6h5.6M12 11.8v5.6" />
+          <!-- Icon: Marker by SVG Repo — https://www.svgrepo.com/svg/542294/marker (SVG Repo License) -->
+          <svg viewBox="0 0 1024 1024" width="24" height="24" fill="currentColor">
+            <path d="M426.21 582.39h-3.76c-10.22-0.04-18.47-8.35-18.43-18.57 0.04-10.19 8.31-18.43 18.5-18.43h0.07c67.73 0.24 133.85-6.48 196.53-19.98 52.04-11.21 90.52-24.7 113.64-34.04 0.2-0.08 0.68-0.27 0.86-0.97 0.18-0.7-0.13-1.1-0.27-1.27l-64.66-81.03a66.965 66.965 0 0 1-13.63-53.16l21.35-123.19c0.05-0.3 0.14-0.81-0.48-1.33-0.64-0.54-1.16-0.36-1.44-0.26-147.18 50.86-358.01 63.46-366.92 63.97-10.19 0.59-18.94-7.21-19.53-17.41-0.59-10.2 7.21-18.94 17.41-19.53 2.13-0.12 214.67-12.83 356.95-62 13.01-4.5 27.03-1.86 37.5 7.05 10.46 8.9 15.31 22.3 12.96 35.84l-21.35 123.19c-1.46 8.42 0.76 17.08 6.09 23.76l64.66 81.03c7.65 9.58 10.25 21.88 7.14 33.74-3.11 11.86-11.42 21.29-22.78 25.89-52.6 21.26-163.85 56.72-320.41 56.72zM361.3 829.77c-9.07 0-16.99-6.67-18.29-15.91l-81.08-572.65c-1.43-10.12 5.61-19.48 15.72-20.91 10.11-1.43 19.48 5.61 20.91 15.72l81.08 572.65c1.43 10.12-5.61 19.48-15.72 20.91-0.88 0.12-1.75 0.19-2.62 0.19zM789 830.36H248c-10.22 0-18.5-8.28-18.5-18.5s8.28-18.5 18.5-18.5h541c10.22 0 18.5 8.28 18.5 18.5s-8.28 18.5-18.5 18.5z" />
           </svg>
         </div>
         <div class="planner-empty-copy">
           <strong>{{ t('planner.emptyTitle') }}</strong>
           <p>{{ t('planner.empty') }}</p>
         </div>
-        <button class="btn btn-primary w-auto planner-empty-add" :disabled="!canWrite || busy"
-          :title="canWrite ? '' : t('auth.noPerm')" @click="addRow">{{ t('planner.emptyAction') }}</button>
       </div>
 
       <p v-if="!selected && actionError" class="autherr" role="alert">{{ actionError }}</p>

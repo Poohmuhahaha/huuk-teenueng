@@ -109,6 +109,29 @@ jobs:
         working-directory: ./app
         run: bun run test
 
+  site:
+    name: Stage 2b - Marketing Site Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Site Dependencies
+        working-directory: ./site
+        run: bun install --frozen-lockfile
+
+      - name: Site Typecheck
+        working-directory: ./site
+        run: bun run typecheck
+
+      - name: Build Site
+        working-directory: ./site
+        run: bun run build
+
   build:
     name: Stage 3 - Build Production Artifacts
     runs-on: ubuntu-latest
