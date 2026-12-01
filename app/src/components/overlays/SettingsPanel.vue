@@ -14,7 +14,7 @@ import Chip from '@/components/ui/Chip.vue'
 import TableFrame from '@/components/tables/TableFrame.vue'
 import AccountPanel from '@/components/settings/AccountPanel.vue'
 
-const { data: setup, isPending } = useSetup()
+const { data: setup } = useSetup()
 const saveSetup = useSaveSetup()
 const addOption = useAddOption()
 const addUser = useAddUser()
@@ -420,8 +420,7 @@ const PERMISSION_GROUPS: { labelKey: string; items: { key: Permission; labelKey:
 </script>
 
 <template>
-  <div v-if="isPending" class="settings-loading">{{ t('common.loading') }}</div>
-  <div v-else-if="setup" class="settings-shell">
+  <div v-if="setup" class="settings-shell">
     <p v-if="authRequired && !canSetup" class="settings-alert" role="status">
       <strong>{{ t('settings.readOnlyTitle') }}</strong>
       <span>{{ t('setup.readOnlyHint') }}</span>
@@ -840,11 +839,6 @@ const PERMISSION_GROUPS: { labelKey: string; items: { key: Permission; labelKey:
   display: flex;
   flex-direction: column;
   min-width: 0;
-}
-
-.settings-loading {
-  padding: 24px 4px;
-  color: var(--muted);
 }
 
 .settings-alert {

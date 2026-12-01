@@ -104,13 +104,8 @@ const showWorkspaceSetup = computed(
   <RouterView v-if="route.meta.public" />
   <!-- Production gate: nothing to do before signing in. -->
   <LoginPage v-else-if="showLogin" />
-  <!-- Session restore / workspace lookup: branded splash instead of a blank screen. -->
-  <div v-else-if="!ready || workspaceGatePending" class="min-h-screen grid place-items-center bg-wash" role="status" aria-live="polite">
-    <div class="text-center grid gap-2">
-      <div class="text-2xl font-black tracking-[0.2em] text-ink">HUUK</div>
-      <div class="text-xs font-semibold uppercase tracking-wider text-muted">{{ t('common.loading') }}</div>
-    </div>
-  </div>
+  <!-- Session restore / workspace lookup: render nothing (no loading page). -->
+  <div v-else-if="!ready || workspaceGatePending" aria-hidden="true"></div>
   <!-- Workspace lookup failed: give the user a retry instead of an empty shell. -->
   <div v-else-if="workspaceGateError" class="min-h-screen grid place-items-center p-6 bg-wash">
     <div class="card p-6 max-w-sm w-full text-center grid gap-3">
