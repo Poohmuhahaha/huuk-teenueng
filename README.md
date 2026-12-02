@@ -4,8 +4,8 @@
 
 **Open-Source Content Planning, Campaign Management & Multi-Platform Social Studio**
 
-[![Status: WIP](https://img.shields.io/badge/Status-Active%20Development%20(WIP)-f59e0b)](https://github.com/Teenueng-Studio/huuk)
-[![CI/CD Pipeline](https://github.com/Teenueng-Studio/huuk/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/Teenueng-Studio/huuk/actions/workflows/ci-cd.yml)
+[![Status: WIP](https://img.shields.io/badge/Status-Active%20Development%20(WIP)-f59e0b)](https://github.com/Teenueng-Studio/huuk-teenueng)
+[![CI/CD Pipeline](https://github.com/Teenueng-Studio/huuk-teenueng/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/Teenueng-Studio/huuk-teenueng/actions/workflows/ci-cd.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Backend-Rust%20%7C%20Axum%200.8%20%7C%20SQLx%200.8-orange)](https://github.com/tokio-rs/axum)
 [![Vue 3](https://img.shields.io/badge/Frontend-Vue%203.5%20%7C%20TanStack%20Query%20v5-42b883)](https://vuejs.org)
