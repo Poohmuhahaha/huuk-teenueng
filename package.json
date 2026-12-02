@@ -13,13 +13,6 @@
     "server": "cargo run --manifest-path server/Cargo.toml",
     "test": "cargo test --manifest-path server/Cargo.toml && (cd app && bun run test)",
     "build": "cargo build --release --manifest-path server/Cargo.toml && (cd app && bun run build)",
-    "dev:local": "bash ops/scripts/dev.sh --db",
-    "site:dev": "cd site && bun run dev",
-    "site:build": "cd site && bun run build",
-    "site:typecheck": "cd site && bun run typecheck",
-    "site:deploy": "cd site && bun run deploy"
-  },
-  "dependencies": {
-    "wrangler": "^4.160.0"
+    "dev:local": "bash ops/scripts/dev.sh --db"
   }
 }

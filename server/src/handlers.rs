@@ -2580,11 +2580,15 @@ async fn create_new_brand_image_file(
             .await
         {
             Ok(mut handle) => {
-                if handle.write_all(bytes).await.is_err() {
+                if handle.write_all(bytes).await.is_err()
+                    || handle.flush().await.is_err()
+                    || handle.sync_all().await.is_err()
+                {
                     drop(handle);
                     let _ = tokio::fs::remove_file(&path).await;
                     return Err(ApiError::internal("cannot store image"));
                 }
+                drop(handle);
                 return Ok(file);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

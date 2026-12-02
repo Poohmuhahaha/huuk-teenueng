@@ -102,8 +102,7 @@ huuk/
 │     ├─ composables/            # TanStack Query hooks & reactive workspace state
 │     ├─ pages/                  # Route views (Dashboard, Calendar, Studio, Campaigns, Finance, etc.)
 │     └─ tests/                  # Vitest unit & component test suite
-├─ site/                         # Teenueng site + shared Teenueng CMS (Astro, EmDash, D1)
-├─ ops/                          # Operational scripts (dev runner, backup/restore, smoke checks)
+├─ ops/                          # Local development runner
 ├─ CONTRIBUTING.md               # Contribution workflow & coding standards
 ├─ SECURITY.md                   # Vulnerability disclosure policy
 ├─ LICENSE                       # MIT License
@@ -111,6 +110,11 @@ huuk/
 ```
 
 ---
+
+## Related repositories
+
+- [teenueng-site](https://github.com/Teenueng-Studio/teenueng-site) — public website, docs and legal pages
+- [pugu-teenueng](https://github.com/Teenueng-Studio/pugu-teenueng) — Pugu workspace
 
 ## Getting Started
 

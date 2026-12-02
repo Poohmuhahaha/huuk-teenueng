@@ -1,6 +1,6 @@
 # Deploy
 
-Production deployment assets for Huuk and the Teenueng site.
+Production deployment assets for Huuk. The public website is maintained in the separate `teenueng-site` repository.
 
 | File | Purpose |
 | --- | --- |

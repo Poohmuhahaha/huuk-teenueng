@@ -7,8 +7,6 @@
 
 ## Pilot Readiness Gate (2026-11-13)
 
-สรุปสถานะและคำสั่งที่ต้องรัน: `docs/PILOT_READINESS.md` · ขั้นตอน staging: `docs/STAGING_RUNBOOK.md`
-
 - [x] ปิด public registration เป็นค่าเริ่มต้น (`ALLOW_REGISTRATION=false`) และ UI แสดง “Registration is currently closed”
 - [x] G1 privilege escalation ผ่าน display name — register/profile rename ปฏิเสธชื่อใน staff directory + มี regression test
 - [x] G2 paid plan self-upgrade — `set_plan` ให้เฉพาะ `users.manage` ตั้งแพ็กเกจเสียเงิน; frontend แสดง “ติดต่อทีมงาน”
@@ -16,10 +14,6 @@
 - [x] G4 member แก้/ลบ workspace — owner-only พร้อม regression test
 - [x] G5 OAuth pick ข้าม workspace — pick ผูกกับ workspace และตรวจสิทธิ์ผู้เรียก
 - [x] Pricing copy — ฟีเจอร์ที่ยังไม่มีติดป้าย `Planned` ไม่ขายเป็นฟีเจอร์ปัจจุบัน
-- [x] Backup/restore drill — `ops/scripts/backup-drill.sh` + `deploy.sh verify-backup`
-- [x] Rotate bootstrap token — `deploy.sh rotate-admin-token` (ต้อง reconnect platform หลัง rotate)
-- [ ] Staging จริง + smoke test + rotate token (ต้องมี domain/credential)
-- [ ] DPA / pilot agreement / VAT — ร่างแล้วใน `docs/legal/` ต้องให้นักกฎหมาย/นักบัญชีตรวจ
 - [x] Review Hub MVP — magic link, comments, approve/request changes, expiry/revoke
 - [ ] Video timecode proofing / visual diff / white-label PDF — ยังไม่สร้าง
 - [x] Plan limits — workspace/member caps ตาม plan (manual activation, ไม่มี payment gateway)
@@ -28,9 +22,9 @@
 - [ ] `MAX_ACCOUNTS=20` — ต้องตัดสินใจว่าจะเพิ่มก่อนรับเอเจนซีหลายรายหรือไม่
 
 ## Next 3
-1. Deploy staging + `deploy.sh smoke` + `deploy.sh rotate-admin-token` ก่อนเชื่อม OAuth
-2. ต่อ OAuth จริง 1 เจ้า (Meta/Google/TikTok) end-to-end + ตรวจ `/#/profile?oauth`
-3. เปิด backup systemd รายวัน + `deploy.sh verify-backup` และทดสอบ restore บน staging
+1. ต่อ OAuth จริง 1 เจ้า (Meta/Google/TikTok) end-to-end + ตรวจ `/#/profile?oauth`
+2. ตรวจ analytics และ social publishing ที่ยังเป็น partial/mock
+3. ตรวจ staging และ backup กับ private operations repo
 
 ## DoD
 Client ล็อกอิน + สร้าง/ส่งบทความผ่าน `/#/studio` ได้บน `huuk.teenueng.com`
