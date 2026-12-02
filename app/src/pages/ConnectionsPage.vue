@@ -117,9 +117,6 @@ function onToggleActive(id: PlatformId, event: Event): void {
         </div>
         <InfoTip text="Link social media accounts to publish content, schedule campaigns, and track live analytics." />
       </div>
-      <p class="text-xs text-muted mt-1 mb-0 font-sans">
-        Brand &amp; Social Workspace connections for publishing and live analytics.
-      </p>
     </header>
 
     <p v-if="actionError" class="autherr text-xs text-danger mb-4" role="alert">{{ actionError }}</p>
@@ -312,9 +309,6 @@ function onToggleActive(id: PlatformId, event: Event): void {
             </svg>
             <span>{{ connectedCount }} of {{ PLATFORMS.length }} connected</span>
           </span>
-        </div>
-        <div class="text-xs text-muted">
-          {{ canManage ? 'Tokens and permissions are encrypted and synced.' : t('auth.noPerm') }}
         </div>
       </div>
     </DockBar>

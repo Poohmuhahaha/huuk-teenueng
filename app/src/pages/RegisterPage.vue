@@ -182,6 +182,12 @@ async function submit(): Promise<void> {
           </button>
         </form>
         <OAuthButtons />
+        <p class="lp-legal">
+          {{ t('auth.legalPrefix') }}
+          <a href="https://www.teenueng.com/terms" target="_blank" rel="noopener noreferrer">{{ t('auth.terms') }}</a>
+          {{ t('auth.and') }}
+          <a href="https://www.teenueng.com/privacy" target="_blank" rel="noopener noreferrer">{{ t('auth.privacy') }}</a>.
+        </p>
         <p class="lp-foot">
           <button type="button" class="lp-link" @click="router.push('/login')">
             {{ t('auth.haveAccount') }}

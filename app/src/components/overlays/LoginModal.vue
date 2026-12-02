@@ -107,6 +107,12 @@ async function submit(): Promise<void> {
           <button type="button" class="inline-block mt-2 p-0 border-0 bg-transparent text-sm underline cursor-pointer text-ink hover:text-muted text-left" @click="toggleMode">
             {{ mode === 'login' ? t('auth.noAccount') : t('auth.haveAccount') }}
           </button>
+          <p v-if="mode === 'register'" class="mt-3 text-xs text-muted">
+            {{ t('auth.legalPrefix') }}
+            <a href="https://www.teenueng.com/terms" target="_blank" rel="noopener noreferrer" class="underline">{{ t('auth.terms') }}</a>
+            {{ t('auth.and') }}
+            <a href="https://www.teenueng.com/privacy" target="_blank" rel="noopener noreferrer" class="underline">{{ t('auth.privacy') }}</a>.
+          </p>
           <div class="actions flex justify-end gap-2 mt-4 pt-4 border-t border-line">
             <button type="button" class="btn" :disabled="busy" @click="emit('close')">{{ t('common.cancel') }}</button>
             <button type="submit" class="btn btn-primary" :disabled="busy">
