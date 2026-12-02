@@ -42,3 +42,8 @@ passwords
 
 # logs
 *.log
+
+# every environment file variant; templates are explicit exceptions
+**/.env.*
+!**/.env.example
+!**/.env.*.example

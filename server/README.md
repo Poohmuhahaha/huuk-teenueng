@@ -1,4 +1,6 @@
-# Content Planner — Rust backend
+# Huuk API
+
+Part of [Teenueng Studio](https://github.com/Teenueng-Studio). Rust API for the Huuk content workspace.
 
 REST API for the Content Planner app (`../app`). Built with **Axum 0.8 + Tokio + SQLx 0.8 (PostgreSQL 16) + mimalloc + ts-rs**,
 in-memory state backed by PostgreSQL (`DATABASE_URL` + SQLx migrations) and/or atomic JSON snapshots (`DATA_FILE`), JSON with camelCase fields — the exact contract the
@@ -74,8 +76,8 @@ that `/api/docs` and the spec are served.
 
 The frontend picks its data source in `src/api/index.ts`:
 
-- **no env var** → in-memory mock (`../production/src/mock/api.ts`), no server needed
-- **`VITE_API_URL` set** → HTTP client (`../production/src/api/http.ts`) → this server
+- **no env var** → in-memory mock (`../app/src/mock/api.ts`), no server needed
+- **`VITE_API_URL` set** → HTTP client (`../app/src/api/http.ts`) → this server
 
 ```sh
 # app/.env.local
@@ -580,6 +582,6 @@ Recommended next steps for a multi-instance deployment:
 
 ## Why the contract matches the mock
 
-`../production/src/mock/api.ts` is the interface definition for this service (kept in sync by hand; both
+`../app/src/mock/api.ts` is the interface definition for this service (kept in sync by hand; both
 use the same TypeScript types). If you add an endpoint, add it in both places and cover it with a
 test on each side — the frontend's `src/api/http.ts` maps 1:1 to the routes above.

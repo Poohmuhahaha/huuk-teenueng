@@ -4,8 +4,8 @@
 
 **Open-Source Content Planning, Campaign Management & Multi-Platform Social Studio**
 
-[![Status: WIP](https://img.shields.io/badge/Status-Active%20Development%20(WIP)-f59e0b)](https://github.com/Poohmuhahaha/huuk-teenueng)
-[![CI/CD Pipeline](https://github.com/Poohmuhahaha/huuk-teenueng/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/Poohmuhahaha/huuk-teenueng/actions/workflows/ci-cd.yml)
+[![Status: WIP](https://img.shields.io/badge/Status-Active%20Development%20(WIP)-f59e0b)](https://github.com/Teenueng-Studio/huuk)
+[![CI/CD Pipeline](https://github.com/Teenueng-Studio/huuk/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/Teenueng-Studio/huuk/actions/workflows/ci-cd.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Backend-Rust%20%7C%20Axum%200.8%20%7C%20SQLx%200.8-orange)](https://github.com/tokio-rs/axum)
 [![Vue 3](https://img.shields.io/badge/Frontend-Vue%203.5%20%7C%20TanStack%20Query%20v5-42b883)](https://vuejs.org)
@@ -15,6 +15,8 @@
 </div>
 
 > [!WARNING]
+> Part of [Teenueng Studio](https://github.com/Teenueng-Studio).
+>
 > **Project Status: Active Development (Work in Progress / Pre-Alpha)**
 > Huuk is currently under heavy active development and is **not yet feature-complete**. Core architecture, database schemas, API contracts, and UI workflows may change frequently before the first stable release (`v1.0.0`).
 
@@ -100,6 +102,7 @@ huuk/
 │     ├─ composables/            # TanStack Query hooks & reactive workspace state
 │     ├─ pages/                  # Route views (Dashboard, Calendar, Studio, Campaigns, Finance, etc.)
 │     └─ tests/                  # Vitest unit & component test suite
+├─ site/                         # Teenueng site + shared Teenueng CMS (Astro, EmDash, D1)
 ├─ ops/                          # Operational scripts (dev runner, backup/restore, smoke checks)
 ├─ CONTRIBUTING.md               # Contribution workflow & coding standards
 ├─ SECURITY.md                   # Vulnerability disclosure policy

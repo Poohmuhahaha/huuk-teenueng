@@ -1,6 +1,6 @@
 # Ops — deploy, install, back up, verify
 
-Everything needed to run Content Planner in production. Entry-point scripts live
+Everything needed to run Huuk in production. Entry-point scripts live
 in `scripts/` (`dev.sh` for development, `deploy.sh` for Docker Compose); this
 folder holds what they act on.
 

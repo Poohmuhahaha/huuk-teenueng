@@ -1,4 +1,6 @@
-# Huuk by teenueng — production frontend
+# Huuk web app
+
+Part of [Teenueng Studio](https://github.com/Teenueng-Studio). This is the Vue frontend for the Huuk content workspace.
 
 A production-grade build of the Huuk by teenueng frontend. It grew out of the original
 wireframe prototype (now archived at `../../archive/wireframe/`) and is the canonical app —
