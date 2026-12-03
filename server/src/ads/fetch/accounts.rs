@@ -6,7 +6,7 @@ use crate::ads::parse::{parse_ad_account, permission_hint, rows};
 use crate::model::AdAccount;
 use crate::oauth::OauthSettings;
 
-use super::super::graph::graph_get;
+use super::super::graph::{graph_get, graph_get_paged};
 use super::KEEP_ACCOUNTS;
 
 const ACCOUNT_FIELDS: &str =
@@ -17,25 +17,17 @@ pub async fn fetch_ad_accounts(
     token: &str,
 ) -> Result<Vec<AdAccount>, String> {
     let base = oauth.graph_base.as_str();
-    let body = graph_get(
+    let raw_accounts = graph_get_paged(
         base,
         oauth,
         "/me/adaccounts",
-        &[("fields", ACCOUNT_FIELDS), ("limit", "50")],
+        &[("fields", ACCOUNT_FIELDS)],
         token,
+        50,
+        KEEP_ACCOUNTS,
     )
     .await?;
-    if body
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .is_none()
-    {
-        return Err("ad accounts response is missing its data array".into());
-    }
-    let mut accounts: Vec<AdAccount> = rows(&body, "data")
-        .iter()
-        .filter_map(parse_ad_account)
-        .collect();
+    let mut accounts: Vec<AdAccount> = raw_accounts.iter().filter_map(parse_ad_account).collect();
 
     if accounts.is_empty() {
         // Business-owned accounts are omitted from /me/adaccounts without this

@@ -79,6 +79,73 @@ fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Follows `paging.next` until `max_items` or the end of the list. Used for
+/// the Page feed and Instagram media so older posts are not silently dropped.
+#[allow(clippy::too_many_arguments)]
+async fn graph_get_pages(
+    base: &str,
+    oauth: &OauthSettings,
+    path: &str,
+    query: &[(&str, &str)],
+    token: &str,
+    page_limit: usize,
+    max_items: usize,
+    label: &str,
+) -> Result<Vec<Value>, String> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut next: Option<String> = None;
+    loop {
+        let body = match next.take() {
+            Some(url) => {
+                let res = oauth
+                    .http()
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("graph request failed: {}", e.without_url()))?;
+                let status = res.status();
+                let body: Value = res.json().await.map_err(|e| {
+                    format!(
+                        "graph response was not JSON ({status}): {}",
+                        e.without_url()
+                    )
+                })?;
+                if let Some(err) = body.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown Meta error");
+                    return Err(format!("graph error: {msg}"));
+                }
+                body
+            }
+            None => {
+                let limit = page_limit.to_string();
+                let mut page_query = query.to_vec();
+                page_query.push(("limit", limit.as_str()));
+                graph_get(base, oauth, path, &page_query, token).await?
+            }
+        };
+        let Some(rows) = body.get("data").and_then(Value::as_array) else {
+            return Err(format!("{label} response is missing its data array"));
+        };
+        items.extend(rows.iter().cloned());
+        if items.len() >= max_items {
+            items.truncate(max_items);
+            break;
+        }
+        next = body
+            .get("paging")
+            .and_then(|paging| paging.get("next"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if next.is_none() {
+            break;
+        }
+    }
+    Ok(items)
+}
+
 /// Reaction/clicks maps come back as `{ "like": 3, "love": 1 }`.
 pub fn parse_count_map(value: Option<&Value>) -> std::collections::BTreeMap<String, u64> {
     let mut map = std::collections::BTreeMap::new();
@@ -335,6 +402,7 @@ pub async fn fetch_meta(
     let fetched_at = now_secs();
     let mut accounts = Vec::new();
     let mut posts: Vec<LivePost> = Vec::new();
+    let mut partial_errors: Vec<String> = Vec::new();
 
     // Page + linked Instagram account in one call.
     let page = graph_get(
@@ -358,24 +426,21 @@ pub async fn fetch_meta(
     }
 
     // Facebook Page posts.
-    let feed = graph_get(
+    let rows = graph_get_pages(
         base,
         oauth,
         &format!("/{page_id}/posts"),
-        &[
-            (
-                "fields",
-                "id,message,created_time,permalink_url,full_picture,attachments{media_type,title,unshimmed_url,url},shares,likes.summary(true),comments.summary(true)",
-            ),
-            ("limit", "25"),
-        ],
+        &[(
+            "fields",
+            "id,message,created_time,permalink_url,full_picture,attachments{media_type,title,unshimmed_url,url},shares,likes.summary(true),comments.summary(true)",
+        )],
         token,
+        50,
+        KEEP_LIMIT,
+        "feed",
     )
     .await?;
-    let Some(rows) = feed.get("data").and_then(Value::as_array) else {
-        return Err("graph feed response is missing its data array".into());
-    };
-    for row in rows {
+    for row in &rows {
         if let Some(post) = parse_fb_post(row, fetched_at) {
             posts.push(post);
         }
@@ -383,35 +448,25 @@ pub async fn fetch_meta(
 
     // Instagram media, when a business account is linked.
     if let Some(account) = &ig_account {
-        match graph_get(
+        match graph_get_pages(
             base,
             oauth,
             &format!("/{}/media", account.id),
-            &[
-                (
-                    "fields",
-                    "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count",
-                ),
-                ("limit", "25"),
-            ],
+            &[(
+                "fields",
+                "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count",
+            )],
             token,
+            50,
+            KEEP_LIMIT,
+            "instagram media",
         )
         .await
         {
-            Ok(media) => {
-                match media.get("data").and_then(Value::as_array) {
-                    Some(rows) => {
-                        for row in rows {
-                            if let Some(post) = parse_ig_media(row, fetched_at) {
-                                posts.push(post);
-                            }
-                        }
-                    }
-                    None => {
-                        // Malformed response: keep the previous Instagram
-                        // mirror instead of silently erasing it.
-                        tracing::warn!("instagram media response is missing its data array");
-                        keep_previous_instagram(previous, &mut posts);
+            Ok(rows) => {
+                for row in &rows {
+                    if let Some(post) = parse_ig_media(row, fetched_at) {
+                        posts.push(post);
                     }
                 }
             }
@@ -419,6 +474,7 @@ pub async fn fetch_meta(
                 // The Page mirror is still useful without Instagram, but the
                 // old Instagram posts must not disappear on a transient error.
                 tracing::warn!(%error, "instagram media fetch failed");
+                partial_errors.push(format!("Instagram media: {error}"));
                 keep_previous_instagram(previous, &mut posts);
             }
         }
@@ -462,6 +518,7 @@ pub async fn fetch_meta(
             }
         }
         if !page_insights_ok {
+            partial_errors.push("Page insights are temporarily unavailable".into());
             if let Some(previous) = &previous_meta {
                 account.engagements = previous.engagements;
                 account.page_views = previous.page_views;
@@ -491,6 +548,7 @@ pub async fn fetch_meta(
             account.net_follows = gained - lost;
         }
         if !follow_insights_ok {
+            partial_errors.push("Follower insights are temporarily unavailable".into());
             if let Some(previous) = &previous_meta {
                 account.net_follows = previous.net_follows;
             }
@@ -501,6 +559,7 @@ pub async fn fetch_meta(
     // and (for videos) watch time. Meta only still exposes a small metric set
     // for the new Pages experience, so an invalid metric fails the whole call
     // and we retry with the always-valid reactions metric.
+    let mut failed_post_insights = 0usize;
     for post in posts.iter_mut().take(INSIGHT_LIMIT) {
         if post.platform == "instagram" {
             let metrics = if post.kind == "reel" || post.kind == "video" {
@@ -526,7 +585,10 @@ pub async fn fetch_meta(
                 )
                 .await;
             }
-            let Ok(body) = body else { continue };
+            let Ok(body) = body else {
+                failed_post_insights += 1;
+                continue;
+            };
             if let Some(views) = insight_of(&body, "views") {
                 post.views = as_u64(Some(&views));
             }
@@ -562,6 +624,7 @@ pub async fn fetch_meta(
             .await;
         }
         let Ok(body) = body else {
+            failed_post_insights += 1;
             if let Some(previous) = previous
                 .and_then(|live| live.posts.iter().find(|candidate| candidate.id == post.id))
             {
@@ -584,11 +647,16 @@ pub async fn fetch_meta(
             post.video_length = as_u64(Some(&length));
         }
     }
+    if failed_post_insights > 0 {
+        partial_errors.push(format!(
+            "{failed_post_insights} post insight refresh(es) failed"
+        ));
+    }
     Ok(LiveData {
         fetched_at: Some(fetched_at),
         accounts,
         posts,
-        error: String::new(),
+        error: partial_errors.join("; "),
     })
 }
 
@@ -726,12 +794,20 @@ pub async fn refresh_workspace(state: &AppState, workspace_id: &str) -> Result<L
         Ok(live) => {
             let mut store = state.write().await;
             if let Some(workspace) = store.workspace_mut(workspace_id) {
-                let count = live.posts.len() as u32;
+                let media_count = live
+                    .accounts
+                    .iter()
+                    .find(|account| account.platform == "instagram" && account.posts > 0)
+                    .map(|account| account.posts.min(u32::MAX as u64) as u32);
                 workspace.live = live.clone();
                 if let Some(connection) = workspace.connections.iter_mut().find(|c| c.id == "meta")
                 {
                     connection.last_sync = Some(crate::store::stamp());
-                    connection.media_count = count;
+                    // The feed is paginated/capped; never report the fetched
+                    // page size as the account's total media count.
+                    if let Some(count) = media_count {
+                        connection.media_count = count;
+                    }
                 }
             }
             tracing::info!(

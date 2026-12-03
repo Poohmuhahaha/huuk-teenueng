@@ -354,9 +354,14 @@ async fn persist_loop(state: AppState, path: Option<PathBuf>, db_pool: Option<sq
     let mut last: Option<u64> = None;
     loop {
         ticker.tick().await;
-        let bytes = {
+        // Prune under the write lock, then serialize under a read lock so a
+        // large snapshot does not block every request for the duration.
+        {
             let mut store = state.write().await;
             store.prune_ephemeral();
+        }
+        let bytes = {
+            let store = state.read().await;
             match store.snapshot_bytes() {
                 Ok(bytes) => bytes,
                 Err(error) => {

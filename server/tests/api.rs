@@ -3243,6 +3243,7 @@ fn seed_pick(
             accounts: vec![account("Page One", "111"), account("Page Two", "222")],
             created,
             workspace_id: content_planner_server::store::DEFAULT_WORKSPACE_ID.into(),
+            account: String::new(),
         },
     );
 }

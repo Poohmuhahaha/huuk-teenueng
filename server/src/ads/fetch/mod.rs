@@ -27,3 +27,4 @@ pub(super) const KEEP_ACCOUNTS: usize = 5;
 pub(super) const KEEP_CAMPAIGNS: usize = 200;
 pub(super) const KEEP_ADSETS: usize = 500;
 pub(super) const KEEP_ADS: usize = 1000;
+pub(super) const KEEP_INSIGHTS: usize = 1000;

@@ -286,6 +286,8 @@ pub struct PendingPick {
     pub created: DateTime<Utc>,
     /// Workspace the connect flow was started from.
     pub workspace_id: String,
+    /// Account that started the flow (empty for demo/operator).
+    pub account: String,
 }
 
 /// How long a pending page pick stays valid.
@@ -408,7 +410,7 @@ pub async fn callback(
 
     // Validate (and consume) the single-use state under a short lock, then
     // release it before any network I/O.
-    let (oauth, workspace_id, mock_allowed) = {
+    let (oauth, workspace_id, mock_allowed, starter_account) = {
         let mut store = s.write().await;
         store.prune_ephemeral();
         let state = q
@@ -461,7 +463,12 @@ pub async fn callback(
             let oauth = store.oauth.clone();
             return Ok(workspace_gone_redirect(&oauth.frontend_url, p.id));
         }
-        (store.oauth.clone(), workspace_id, mock_flow_allowed(&store))
+        (
+            store.oauth.clone(),
+            workspace_id,
+            mock_flow_allowed(&store),
+            entry.account.clone(),
+        )
     };
 
     enum Outcome {
@@ -556,6 +563,7 @@ pub async fn callback(
                         accounts,
                         created: Utc::now(),
                         workspace_id: workspace_id.clone(),
+                        account: starter_account.clone(),
                     },
                 );
                 return Ok(redirect_to_frontend(
@@ -655,6 +663,13 @@ pub async fn pending_pick(
         return Err(ApiError::bad_request("pick does not match platform"));
     }
     let account = crate::handlers::current_account(&store, &headers);
+    if !entry.account.is_empty()
+        && account
+            .as_deref()
+            .is_some_and(|email| !email.eq_ignore_ascii_case(&entry.account))
+    {
+        return Err(ApiError::not_found("unknown or expired pick"));
+    }
     if !store
         .workspace(&entry.workspace_id)
         .is_some_and(|w| w.visible_to(account.as_deref()))
@@ -716,6 +731,13 @@ pub async fn choose_page(
     if !workspace.visible_to(caller.as_deref()) {
         return Err(ApiError::not_found("unknown or expired pick"));
     }
+    if !entry.account.is_empty()
+        && caller
+            .as_deref()
+            .is_some_and(|email| !email.eq_ignore_ascii_case(&entry.account))
+    {
+        return Err(ApiError::not_found("unknown or expired pick"));
+    }
     let workspace_id = entry.workspace_id.clone();
     let Some(account) = entry
         .accounts
@@ -751,29 +773,57 @@ async fn meta_pages(
     edge: &str,
     fields: &str,
 ) -> Result<Vec<Value>, String> {
-    let response = oauth
-        .client
-        .get(format!("{}{edge}", oauth.graph_base))
-        .query(&[("fields", fields), ("access_token", access_token)])
-        .send()
-        .await
-        .map_err(|_| "account request failed".to_string())?;
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| format!("account response was not JSON (HTTP {status})"))?;
-    if body.get("error").is_some() {
-        return Err(format!(
-            "meta error: {}",
-            provider_failure(status, &body, "unknown Meta error")
-        ));
+    let mut items: Vec<Value> = Vec::new();
+    let mut next: Option<String> = None;
+    loop {
+        let response = match next.take() {
+            Some(url) => oauth
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| "account request failed".to_string())?,
+            None => oauth
+                .client
+                .get(format!("{}{edge}", oauth.graph_base))
+                .query(&[
+                    ("fields", fields),
+                    ("access_token", access_token),
+                    ("limit", "100"),
+                ])
+                .send()
+                .await
+                .map_err(|_| "account request failed".to_string())?,
+        };
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| format!("account response was not JSON (HTTP {status})"))?;
+        if body.get("error").is_some() {
+            return Err(format!(
+                "meta error: {}",
+                provider_failure(status, &body, "unknown Meta error")
+            ));
+        }
+        let Some(rows) = body.get("data").and_then(Value::as_array) else {
+            return Err("meta page response is missing its data array".into());
+        };
+        items.extend(rows.iter().cloned());
+        if items.len() >= 200 {
+            items.truncate(200);
+            break;
+        }
+        next = body
+            .get("paging")
+            .and_then(|paging| paging.get("next"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if next.is_none() {
+            break;
+        }
     }
-    Ok(body
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    Ok(items)
 }
 
 /// Best-effort diagnosis for an empty `/me/accounts` response: logs which
@@ -1318,29 +1368,29 @@ async fn fetch_accounts(
         "meta" => {
             let fields = "id,name,link,access_token";
             let mut pages = meta_pages(oauth, access_token, "/me/accounts", fields).await?;
-            if pages.is_empty() {
-                // Pages that live in a Business portfolio are omitted from
-                // `/me/accounts`; `/me/assigned_pages` returns them through
-                // task-based access (needs the business_management scope).
-                pages = match meta_pages(oauth, access_token, "/me/assigned_pages", fields).await {
-                    Ok(pages) => {
-                        if !pages.is_empty() {
-                            tracing::info!(
-                                count = pages.len(),
-                                "meta pages resolved via assigned_pages fallback"
-                            );
+            // Business-portfolio Pages are omitted from `/me/accounts`; query
+            // the assigned-pages edge too and union both lists instead of only
+            // falling back when the personal list is empty.
+            match meta_pages(oauth, access_token, "/me/assigned_pages", fields).await {
+                Ok(more) => {
+                    for page in more {
+                        let id = page.get("id").and_then(Value::as_str).unwrap_or_default();
+                        if !id.is_empty()
+                            && !pages.iter().any(|existing| {
+                                existing.get("id").and_then(Value::as_str) == Some(id)
+                            })
+                        {
+                            pages.push(page);
                         }
-                        pages
                     }
-                    Err(e) => {
-                        tracing::info!(
-                            edge = "/me/assigned_pages",
-                            error = %redact_secrets(&e),
-                            "assigned_pages fallback unavailable"
-                        );
-                        Vec::new()
-                    }
-                };
+                }
+                Err(e) => {
+                    tracing::info!(
+                        edge = "/me/assigned_pages",
+                        error = %redact_secrets(&e),
+                        "assigned_pages lookup unavailable"
+                    );
+                }
             }
             if pages.is_empty() {
                 diagnose_meta_account(oauth, access_token).await;
@@ -1835,6 +1885,7 @@ mod tests {
                 accounts: vec![account("Page One", "111"), account("Page Two", "222")],
                 created: Utc::now(),
                 workspace_id: workspace_id.into(),
+                account: String::new(),
             },
         );
     }

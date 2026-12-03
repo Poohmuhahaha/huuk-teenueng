@@ -262,19 +262,26 @@ async fn sync_reviews(
     tx: &mut Transaction<'_, Postgres>,
     snapshot: &Value,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM review_links")
-        .execute(&mut **tx)
-        .await?;
+    let mut keep = Vec::new();
     for review in array(snapshot, "reviews") {
         let id = s(review, "id");
         if id.is_empty() {
             continue;
         }
+        keep.push(id.clone());
         sqlx::query(
             r#"
             INSERT INTO review_links
                 (id, workspace_id, content_id, token_hash, created_at, expires_at, payload)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (id) DO UPDATE
+            SET workspace_id = EXCLUDED.workspace_id,
+                content_id = EXCLUDED.content_id,
+                token_hash = EXCLUDED.token_hash,
+                created_at = EXCLUDED.created_at,
+                expires_at = EXCLUDED.expires_at,
+                payload = EXCLUDED.payload
+            WHERE review_links.payload IS DISTINCT FROM EXCLUDED.payload
             "#,
         )
         .bind(&id)
@@ -286,6 +293,16 @@ async fn sync_reviews(
         .bind(review.clone())
         .execute(&mut **tx)
         .await?;
+    }
+    if keep.is_empty() {
+        sqlx::query("DELETE FROM review_links")
+            .execute(&mut **tx)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM review_links WHERE id <> ALL($1)")
+            .bind(&keep)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(())
 }
@@ -303,11 +320,26 @@ async fn sync_accounts(
             continue;
         }
         keep.insert(email.clone());
-        let role = if owners.contains(&email) {
-            "owner"
-        } else {
-            "member"
-        };
+        let username = s(account, "username");
+        let directory_role = snapshot
+            .get("setup")
+            .and_then(|setup| setup.get("users"))
+            .and_then(Value::as_array)
+            .and_then(|users| {
+                users.iter().find(|user| {
+                    let handle = s(user, "username");
+                    !handle.is_empty() && handle.eq_ignore_ascii_case(&username)
+                })
+            })
+            .map(|user| s(user, "role"))
+            .filter(|role| !role.is_empty());
+        let role = directory_role.unwrap_or_else(|| {
+            if owners.contains(&email) {
+                "owner".to_string()
+            } else {
+                "member".to_string()
+            }
+        });
         sqlx::query(
             r#"
             INSERT INTO users (email, username, name, role, plan, status, pw_hash, last_active, payload, updated_at)
