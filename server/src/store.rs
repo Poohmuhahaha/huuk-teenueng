@@ -23,11 +23,17 @@ use crate::model::*;
 /// How long a session token stays valid.
 pub const SESSION_TTL_DAYS: i64 = 7;
 
+/// How long an expired/revoked review link and its comments are retained for
+/// audit before the ephemeral sweep removes them.
+pub const REVIEW_RETENTION_DAYS: i64 = 30;
+
 /// Maximum live sessions kept per account (oldest are evicted first).
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 20;
 
 /// Failed logins allowed per account inside [`LOGIN_WINDOW_MIN`] before lockout.
 pub const LOGIN_MAX_FAILURES: u32 = 10;
+/// Hard cap on failed-login bookkeeping entries (distinct email|IP pairs).
+pub const MAX_LOGIN_ATTEMPTS: usize = 10_000;
 
 /// Sliding window for the failed-login lockout.
 pub const LOGIN_WINDOW_MIN: i64 = 15;
@@ -42,7 +48,7 @@ pub const USERNAME_MAX_CHARS: usize = 30;
 
 /// Snapshot format version — bump when the persisted shape changes.
 /// v2 moved brand + connections into per-workspace containers.
-const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Id of the workspace created for snapshots that predate workspaces.
 pub const DEFAULT_WORKSPACE_ID: &str = "ws-default";
@@ -62,6 +68,11 @@ pub struct Account {
     pub username: String,
     pub email: String,
     pub password_hash: String,
+    /// True when a verified identity provider or the operator proved this
+    /// address. Password self-registration starts false: a later verified
+    /// social login then evicts a password set by a pre-registrant.
+    #[serde(default)]
+    pub email_verified: bool,
     /// SaaS package for this account ("free", "pro", "business").
     #[serde(default = "default_plan")]
     pub plan: String,
@@ -182,7 +193,6 @@ pub struct LoginAttempt {
     pub window_start: DateTime<Utc>,
 }
 
-#[derive(Debug)]
 pub struct Store {
     pub setup: SetupConfig,
     pub posts: Vec<Post>,
@@ -253,6 +263,31 @@ pub struct Store {
     pub db: Option<sqlx::PgPool>,
 }
 
+/// Debug output is deliberately redacted: the store holds provider tokens,
+/// the operator recovery token, the sealing key and password hashes. A panic
+/// or a future `tracing::debug!(?store)` must not print them.
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("demo_mode", &self.demo_mode)
+            .field("auth_required", &self.setup.auth_required)
+            .field("accounts", &self.accounts.len())
+            .field("sessions", &self.sessions.len())
+            .field("workspaces", &self.workspaces.len())
+            .field("posts", &self.posts.len())
+            .field("content", &self.content.len())
+            .field("campaigns", &self.campaigns.len())
+            .field("reviews", &self.reviews.len())
+            .field("platform_tokens", &self.platform_tokens.len())
+            .field("sealed_tokens", &self.platform_tokens_enc.len())
+            .field("oauth_states", &self.oauth_states.len())
+            .field("oauth_picks", &self.oauth_picks.len())
+            .field("database", &self.db.is_some())
+            .field("r2", &self.r2.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Hashes a password with Argon2id (default params); returns a PHC string.
 pub fn hash_password(pw: &str) -> String {
     let salt = SaltString::generate(&mut OsRng);
@@ -302,9 +337,9 @@ pub fn session_key(token: &str) -> String {
     out.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Collision-free identifiers: prefix + 8 random hex chars.
+/// Collision-resistant identifiers: prefix + 16 random hex chars (64-bit).
 pub fn uid(prefix: &str) -> String {
-    format!("{prefix}-{}", random_hex(4))
+    format!("{prefix}-{}", random_hex(8))
 }
 
 pub fn stamp() -> String {
@@ -357,6 +392,7 @@ fn post(
         done,
         platforms: platforms.iter().map(|s| s.to_string()).collect(),
         locked_by: None,
+        locked_by_key: None,
     }
 }
 
@@ -1072,6 +1108,9 @@ byproduct of a calm routine, not the other way around.\n\nRead more on the [plan
             seo_description: String::new(),
             tags: vec!["routine".into()],
             status: "draft".into(),
+            slug: Some("slow-mornings".into()),
+            kind: Some("article".into()),
+            hero_image_url: Some(String::new()),
         }],
     };
     let draft = Content {
@@ -1304,6 +1343,20 @@ impl Store {
         self.workspaces.iter().find(|w| w.id == id)
     }
 
+    /// The plan that governs a workspace's features: the owner's plan, or the
+    /// caller's plan for legacy/operator-owned (ownerless) workspaces.
+    pub fn workspace_owner_plan(&self, workspace_id: &str, fallback: &str) -> String {
+        self.workspace(workspace_id)
+            .map(|workspace| workspace.owner.clone())
+            .filter(|owner| !owner.is_empty())
+            .and_then(|owner| {
+                self.accounts
+                    .get(&owner)
+                    .map(|account| account.plan.clone())
+            })
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
     pub fn workspace_mut(&mut self, id: &str) -> Option<&mut Workspace> {
         self.workspaces.iter_mut().find(|w| w.id == id)
     }
@@ -1331,8 +1384,13 @@ impl Store {
     /// sealing secret. No-op for short/empty secrets (demo mode): tokens then
     /// live in memory only.
     pub fn enable_token_vault(&mut self, admin_token: &str) {
-        let salt = crate::secrets::from_hex(&self.token_salt)
-            .unwrap_or_else(|| crate::secrets::new_salt().to_vec());
+        let salt = crate::secrets::from_hex(&self.token_salt).unwrap_or_else(|| {
+            let fresh = crate::secrets::new_salt().to_vec();
+            // Persist the replacement salt immediately; otherwise every boot
+            // derives a different key and all sealed tokens become unusable.
+            self.token_salt = crate::secrets::to_hex(&fresh);
+            fresh
+        });
         self.token_sealing_key = crate::secrets::derive_key(admin_token, &salt);
         if self.token_sealing_key.is_none() {
             tracing::warn!(
@@ -1564,6 +1622,30 @@ impl Store {
             entry.window_start = now;
         }
         entry.failures += 1;
+        self.cap_login_attempts(now);
+    }
+
+    /// Keeps the failed-login map bounded even if a caller rotates spoofed IPs
+    /// or emails faster than the periodic prune runs.
+    fn cap_login_attempts(&mut self, now: DateTime<Utc>) {
+        if self.login_attempts.len() <= MAX_LOGIN_ATTEMPTS {
+            return;
+        }
+        self.login_attempts
+            .retain(|_, attempt| now - attempt.window_start <= Duration::minutes(LOGIN_WINDOW_MIN));
+        if self.login_attempts.len() <= MAX_LOGIN_ATTEMPTS {
+            return;
+        }
+        let mut oldest: Vec<(DateTime<Utc>, String)> = self
+            .login_attempts
+            .iter()
+            .map(|(key, attempt)| (attempt.window_start, key.clone()))
+            .collect();
+        oldest.sort_by_key(|(started, _)| *started);
+        let excess = self.login_attempts.len() - MAX_LOGIN_ATTEMPTS;
+        for (_, key) in oldest.into_iter().take(excess) {
+            self.login_attempts.remove(&key);
+        }
     }
 
     pub fn clear_login_failures(&mut self, email: &str) {
@@ -1582,6 +1664,21 @@ impl Store {
             .retain(|_, p| now - p.created <= pick_window);
         self.login_attempts
             .retain(|_, a| now - a.window_start <= Duration::minutes(LOGIN_WINDOW_MIN));
+        // Expired/revoked review links are kept for a short audit window, then
+        // pruned so comments/PII do not accumulate in memory or snapshots
+        // forever. Active links are untouched.
+        let retention = Duration::days(REVIEW_RETENTION_DAYS);
+        self.reviews.retain(|link| {
+            let reference = if link.revoked {
+                link.revoked_at.as_deref().unwrap_or(&link.created_at)
+            } else {
+                link.expires_at.as_str()
+            };
+            match chrono::DateTime::parse_from_rfc3339(reference) {
+                Ok(at) => at.with_timezone(&Utc) + retention > now,
+                Err(_) => true,
+            }
+        });
     }
 
     /// Lowercase username → account email.
@@ -1607,14 +1704,63 @@ impl Store {
 
     /// A username derived from `preferred` that no other account holds.
     pub fn unique_username(&self, preferred: &str, exclude_email: Option<&str>) -> String {
-        let taken: HashSet<String> = self
+        let mut taken: HashSet<String> = self
             .accounts
             .iter()
             .filter(|(email, _)| Some(email.as_str()) != exclude_email)
             .filter(|(_, account)| !account.username.is_empty())
             .map(|(_, account)| account.username.to_ascii_lowercase())
             .collect();
+        // Directory rows can outlive an account (legacy/demo snapshots). Never
+        // hand out a username that would resolve to one of those stale rows.
+        taken.extend(
+            self.setup
+                .users
+                .iter()
+                .filter_map(|user| user.username.as_deref())
+                .map(str::to_ascii_lowercase),
+        );
         unique_username_from(&generated_username(preferred), &taken)
+    }
+
+    /// Creates a local account for a verified Teenueng/Google identity when it
+    /// does not exist yet. OIDC accounts get an unusable random password; they
+    /// authenticate through the identity provider, not the password form.
+    pub fn ensure_oidc_account(&mut self, email: &str, name: &str) -> Result<(), &'static str> {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() || !email.contains('@') {
+            return Err("invalid email");
+        }
+        if self.accounts.contains_key(&email) {
+            return Ok(());
+        }
+        if self.accounts.len() >= MAX_ACCOUNTS {
+            return Err("account limit reached");
+        }
+        let display_name = if name.trim().is_empty() {
+            email.split('@').next().unwrap_or("User").to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let username = self.unique_username(&display_name, None);
+        self.accounts.insert(
+            email.clone(),
+            Account {
+                name: display_name.clone(),
+                username: username.clone(),
+                email: email.clone(),
+                password_hash: hash_password(&random_hex(16)),
+                email_verified: true,
+                plan: default_plan(),
+                last_active: None,
+            },
+        );
+        self.setup.users.push(User {
+            name: display_name,
+            role: "Viewer".into(),
+            username: Some(username),
+        });
+        Ok(())
     }
 
     /// Directory entry linked to an account by username, with a legacy
@@ -1870,12 +2016,13 @@ impl Store {
     /// dropped — one Meta login covers both — and stored tokens follow.
     pub fn migrate_platforms(&mut self) {
         for workspace in &mut self.workspaces {
+            let existing = workspace.connections.clone();
             let mut ordered: Vec<PlatformConnection> = Vec::new();
             for mut slot in blank_connections() {
-                if let Some(existing) = workspace.connections.iter().find(|c| c.id == slot.id) {
-                    slot = existing.clone();
+                if let Some(found) = existing.iter().find(|c| c.id == slot.id) {
+                    slot = found.clone();
                 } else if slot.id == "meta" {
-                    if let Some(old) = workspace.connections.iter().find(|c| c.id == "facebook") {
+                    if let Some(old) = existing.iter().find(|c| c.id == "facebook") {
                         slot = old.clone();
                         slot.id = "meta".into();
                     }
@@ -1893,23 +2040,67 @@ impl Store {
                 }
                 ordered.push(slot);
             }
+            // Never drop a connection just because it is not one of the three
+            // standard slots; append it after the standard ones instead.
+            for connection in existing {
+                if !matches!(connection.id.as_str(), "facebook" | "instagram")
+                    && !ordered.iter().any(|slot| slot.id == connection.id)
+                {
+                    ordered.push(connection);
+                }
+            }
             workspace.connections = ordered;
         }
         // Provider tokens are keyed `{workspace}:{platform}`; carry the Meta
-        // login over and drop the retired Instagram tokens (both the working
-        // copy and the sealed snapshot copy).
-        for tokens in [&mut self.platform_tokens, &mut self.platform_tokens_enc] {
-            let renamed: Vec<(String, String)> = tokens
-                .iter()
-                .filter(|(k, _)| k.ends_with(":facebook"))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (key, token) in renamed {
-                tokens.remove(&key);
-                let meta_key = format!("{}meta", &key[..key.len() - "facebook".len()]);
-                tokens.insert(meta_key, token);
+        // login over and drop the retired Instagram tokens. The sealed map is
+        // handled later by `migrate_legacy_encrypted_tokens` because renaming a
+        // ciphertext without re-sealing breaks its AAD binding.
+        let renamed: Vec<(String, String)> = self
+            .platform_tokens
+            .iter()
+            .filter(|(k, _)| k.contains(":facebook"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, token) in renamed {
+            self.platform_tokens.remove(&key);
+            self.platform_tokens
+                .insert(key.replace(":facebook", ":meta"), token);
+        }
+        self.platform_tokens
+            .retain(|k, _| !k.contains(":instagram"));
+        self.platform_tokens_enc
+            .retain(|k, _| !k.contains(":instagram"));
+    }
+
+    /// Re-seals legacy `:facebook` provider tokens under the `:meta` slot.
+    /// The ciphertext is AAD-bound to its slot, so it must be opened with the
+    /// old AAD and sealed again with the new one (requires the vault key).
+    fn migrate_legacy_encrypted_tokens(&mut self) {
+        let Some(sealing) = self.token_sealing_key else {
+            return;
+        };
+        let keys: Vec<String> = self.platform_tokens_enc.keys().cloned().collect();
+        for key in keys {
+            if !key.contains(":facebook") {
+                continue;
             }
-            tokens.retain(|k, _| !k.ends_with(":instagram"));
+            let new_key = key.replace(":facebook", ":meta");
+            let sealed = self.platform_tokens_enc.get(&key).cloned();
+            if let Some(sealed) = sealed {
+                if let Some(token) = crate::secrets::open(&sealing, key.as_bytes(), &sealed) {
+                    if let Some(re_sealed) =
+                        crate::secrets::seal(&sealing, new_key.as_bytes(), &token)
+                    {
+                        self.platform_tokens_enc.insert(new_key, re_sealed);
+                    }
+                } else {
+                    tracing::warn!(
+                        %key,
+                        "legacy encrypted provider token could not be migrated; reconnect required"
+                    );
+                }
+            }
+            self.platform_tokens_enc.remove(&key);
         }
     }
 
@@ -1978,7 +2169,10 @@ impl Store {
         // Persisted provider tokens are sealed with a key derived from the
         // operator secret, so they survive restarts without lying in the clear.
         match self.admin_token.clone() {
-            Some(secret) => self.enable_token_vault(&secret),
+            Some(secret) => {
+                self.enable_token_vault(&secret);
+                self.migrate_legacy_encrypted_tokens();
+            }
             None => self.token_sealing_key = None,
         }
 
@@ -1988,6 +2182,19 @@ impl Store {
                 .retain(|email, _| !email.ends_with("@studio.local"));
             self.sessions
                 .retain(|_, session| !session.email.ends_with("@studio.local"));
+            // Directory handles whose account was just removed must not survive
+            // either: a new registration with the same username would otherwise
+            // inherit the stale row's role (e.g. demo Owner).
+            let live: HashSet<String> = self
+                .accounts
+                .values()
+                .filter(|account| !account.username.is_empty())
+                .map(|account| account.username.to_ascii_lowercase())
+                .collect();
+            self.setup.users.retain(|user| match &user.username {
+                Some(handle) => live.contains(&handle.to_ascii_lowercase()),
+                None => true,
+            });
         } else {
             // A ready-made client account so the content-studio path can be
             // tried locally: client@studio.local / demo1234 (role Client).
@@ -2030,6 +2237,7 @@ impl Store {
                     username,
                     email,
                     password_hash: hash_password("demo1234"),
+                    email_verified: true,
                     plan: default_plan(),
                     last_active: None,
                 });
@@ -2065,23 +2273,50 @@ impl Store {
                 .map(|account| account.username.clone())
                 .filter(|handle| !handle.is_empty())
                 .unwrap_or_else(|| self.unique_username(&email, Some(&email)));
-            let existing = self.accounts.contains_key(&email);
-            self.accounts.insert(
-                email.clone(),
-                Account {
-                    name: name.clone(),
-                    username: username.clone(),
-                    email: email.clone(),
-                    password_hash: hash_password(&password),
-                    plan: default_plan(),
-                    last_active: None,
-                },
-            );
-            if existing {
-                self.sessions.retain(|_, s| s.email != email);
+            // Bootstrap only: never overwrite the password or plan of an
+            // existing account on every restart. Operators change the password
+            // through the app; a reboot must not revert it (or revoke sessions).
+            match self.accounts.get(&email).cloned() {
+                Some(mut account) => {
+                    account.name = name.clone();
+                    account.username = username.clone();
+                    self.accounts.insert(email.clone(), account);
+                }
+                None => {
+                    self.accounts.insert(
+                        email.clone(),
+                        Account {
+                            name: name.clone(),
+                            username: username.clone(),
+                            email: email.clone(),
+                            password_hash: hash_password(&password),
+                            email_verified: true,
+                            plan: default_plan(),
+                            last_active: None,
+                        },
+                    );
+                }
             }
             if self.setup.owner.trim().is_empty() {
                 self.setup.owner = name.clone();
+            }
+            // A production default workspace must not stay shared/unowned (or
+            // owned by the removed demo account) once an operator account
+            // exists: hand it to the admin so registered users start clean and
+            // can create their own first workspace.
+            if !demo {
+                if let Some(workspace) = self
+                    .workspaces
+                    .iter_mut()
+                    .find(|w| w.id == DEFAULT_WORKSPACE_ID)
+                {
+                    if workspace.owner.is_empty() || workspace.owner.ends_with("@studio.local") {
+                        workspace.owner = email.clone();
+                        workspace
+                            .members
+                            .retain(|member| !member.ends_with("@studio.local"));
+                    }
+                }
             }
             if let Some(user) = self
                 .setup
@@ -3199,6 +3434,7 @@ impl Store {
                             username: username.into(),
                             email: email.into(),
                             password_hash: hash_password("demo1234"),
+                            email_verified: true,
                             plan: default_plan(),
                             last_active: None,
                         },

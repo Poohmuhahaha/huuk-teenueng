@@ -76,10 +76,25 @@ pub async fn create(
         .as_deref()
         .and_then(|email| store.accounts.get(email))
         .map(|account| billing::normalize(&account.plan));
+    if store.workspaces.len() >= MAX_WORKSPACES {
+        return Err(ApiError::bad_request(&format!(
+            "this deployment is at its workspace ceiling ({MAX_WORKSPACES})"
+        )));
+    }
     let cap = plan
         .map(|plan| billing::limits(plan).workspace_cap())
         .unwrap_or(MAX_WORKSPACES);
-    if store.visible_workspaces(account.as_deref()).len() >= cap {
+    // Plan caps count workspaces the account *owns*; being invited to someone
+    // else's workspace must not consume a user's own allowance.
+    let used = match account.as_deref() {
+        Some(email) => store
+            .workspaces
+            .iter()
+            .filter(|workspace| workspace.owner.eq_ignore_ascii_case(email))
+            .count(),
+        None => store.workspaces.len(),
+    };
+    if used >= cap {
         let message = match plan {
             Some(plan) => format!(
                 "your {plan} plan includes {cap} workspace{}; upgrade to create more",
@@ -210,6 +225,8 @@ pub async fn remove(
     // Drop every entity owned by the workspace before removing the container,
     // so planning/content/finance rows cannot outlive it (and cannot be
     // resurrected if the generated id is ever reused).
+    let r2 = store.r2.clone();
+    let db = store.db.clone();
     store.clear_workspace_data(&id);
     store.workspaces.remove(position);
     // Drop everything ephemeral that belonged to the workspace.
@@ -223,6 +240,24 @@ pub async fn remove(
         .first()
         .map(|w| w.id.clone())
         .unwrap_or_default();
+    drop(store);
+    // Delete the workspace's R2 objects after the store lock is released; the
+    // normalized row is removed by the next persistence projection.
+    if let (Some(r2), Some(db)) = (r2, db) {
+        match crate::repo::media_keys_for_workspace(&db, &id).await {
+            Ok(keys) => {
+                for key in keys {
+                    if let Err(error) = r2.delete(&key).await {
+                        tracing::warn!(?error, key = %key, "cannot delete workspace media");
+                    }
+                    if let Err(error) = crate::repo::delete_media_asset(&db, &key).await {
+                        tracing::warn!(%error, key = %key, "cannot delete media row");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, workspace = %id, "cannot list workspace media"),
+        }
+    }
     tracing::info!(workspace = %id, "workspace deleted");
     Ok(Json(json!({ "deleted": id, "fallback": fallback })))
 }

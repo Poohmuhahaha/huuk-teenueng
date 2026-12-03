@@ -44,8 +44,10 @@ use tower_http::{
 
 pub type AppState = Arc<RwLock<store::Store>>;
 
-/// Largest accepted request body (JSON payloads are small).
-pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Largest accepted request body. Content bodies allow 200k characters, which
+/// is ~600 KB for Thai text in JSON, so the old 256 KiB cap rejected valid,
+/// documented bodies before the character validator ran.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Request deadline — keeps a stuck handler from pinning a connection forever.
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -223,6 +225,17 @@ pub fn app_with_static(state: AppState, static_dir: Option<PathBuf>) -> Router {
             "/api/auth/oauth/github/callback",
             get(handlers::github_login_callback),
         )
+        .route(
+            "/api/auth/oidc/status",
+            get(handlers::teueneng_login_status),
+        )
+        .route("/api/auth/oidc/start", get(handlers::teueneng_login_start))
+        .route(
+            "/api/auth/oidc/callback",
+            get(handlers::teueneng_login_callback),
+        )
+        .route("/api/auth/oidc/logout", get(handlers::teueneng_logout))
+        .route("/api/auth/oidc/reset", get(handlers::teueneng_login_reset))
         .route("/api/auth/refresh", post(handlers::refresh))
         .route("/api/auth/me", get(handlers::me))
         .route("/api/auth/logout", post(handlers::logout))
@@ -319,8 +332,14 @@ pub fn app_with_static(state: AppState, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/api/ideas/{id}/toggle", post(handlers::toggle_idea))
         .route("/api/ideas/{id}/promote", post(handlers::promote_idea))
-        .route("/api/tags", get(handlers::list_tags))
-        .route("/api/tags/{id}", post(handlers::add_tag))
+        .route(
+            "/api/tags",
+            get(handlers::list_tags).post(handlers::create_tag_group),
+        )
+        .route(
+            "/api/tags/{id}",
+            post(handlers::add_tag).delete(handlers::delete_tag_group),
+        )
         .route("/api/metrics", get(handlers::list_metrics))
         .route("/api/metrics/import", post(handlers::import_metrics))
         .route("/api/live", get(handlers::get_live))
@@ -420,11 +439,14 @@ pub fn app_with_static(state: AppState, static_dir: Option<PathBuf>) -> Router {
         router = router.route("/", get(handlers::root));
     }
     let read_state = state.clone();
+    let sso_state = state.clone();
     router
+        .method_not_allowed_fallback(handlers::method_not_allowed)
         .fallback(move |req: Request| {
             let dir = fallback_dir.clone();
             async move { handlers::serve_fallback(dir, req).await }
         })
+        .layer(middleware::from_fn_with_state(sso_state, root_sso_redirect))
         .layer(middleware::from_fn_with_state(
             read_state,
             require_read_auth,
@@ -548,7 +570,9 @@ fn rate_class(method: &Method, path: &str) -> Option<RateClass> {
     ) {
         return Some(RateClass::Auth);
     }
-    if (path.starts_with("/api/oauth/") || path.starts_with("/api/auth/oauth/"))
+    if (path.starts_with("/api/oauth/")
+        || path.starts_with("/api/auth/oauth/")
+        || path.starts_with("/api/auth/oidc/"))
         && (path.ends_with("/start") || path.ends_with("/callback"))
     {
         return Some(RateClass::OAuth);
@@ -598,12 +622,52 @@ fn is_public_read(path: &str) -> bool {
         || path.starts_with("/api/public/")
         || path.starts_with("/api/oauth/")
         || path.starts_with("/api/auth/oauth/")
+        || path.starts_with("/api/auth/oidc/")
         || path == "/api/brand"
         || path == "/api/brand/fonts"
         || (path.starts_with("/api/brand/fonts/") && path.ends_with("/file"))
         || path.starts_with("/api/brand/images/")
         || path == "/api/openapi.yaml"
         || path.starts_with("/api/docs")
+}
+
+/// Browser navigations to the product shell without a live session go straight
+/// to Teenueng Auth. This avoids a client-side `/login` hop and the refresh
+/// dance that made the SSO handoff look like a product login screen.
+async fn root_sso_redirect(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if req.method() != Method::GET {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    if !matches!(path, "/" | "/login" | "/register") {
+        return next.run(req).await;
+    }
+    // Without an OIDC client there is nowhere to send the user; let the SPA
+    // show its local login instead of redirecting into a dead end.
+    if !handlers::teueneng_configured() {
+        return next.run(req).await;
+    }
+    let query = req.uri().query().unwrap_or_default();
+    if query.contains("local=1") || query.contains("error=") || query.contains("auth_error=") {
+        return next.run(req).await;
+    }
+    let accepts_html = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"));
+    if !accepts_html {
+        return next.run(req).await;
+    }
+    let signed_in = {
+        let store = s.read().await;
+        handlers::has_read_access(&store, req.headers())
+    };
+    if signed_in {
+        return next.run(req).await;
+    }
+    let headers = req.headers().clone();
+    handlers::teueneng_login_start(State(s), headers).await
 }
 
 /// Blocks anonymous reads of everything else under `/api` when `authRequired`

@@ -14,19 +14,20 @@ pub async fn refresh_workspace_ads(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<AdsData, String> {
-    let (oauth, token) = {
+    let (oauth, token, previous) = {
         let mut store = state.write().await;
-        if store.workspace(workspace_id).is_none() {
+        let Some(workspace) = store.workspace(workspace_id) else {
             return Err("workspace not found".into());
-        }
+        };
+        let previous = workspace.ads.clone();
         let token = meta_user_token(&mut store, workspace_id);
-        (store.oauth.clone(), token)
+        (store.oauth.clone(), token, previous)
     };
     let Some(token) = token else {
         return Err("reconnect Meta to grant access — the stored token is missing".into());
     };
 
-    match fetch_meta_ads(&oauth, &token).await {
+    match fetch_meta_ads(&oauth, &token, Some(&previous)).await {
         Ok(mut ads) => {
             let mut store = state.write().await;
             if let Some(workspace) = store.workspace_mut(workspace_id) {
@@ -40,6 +41,7 @@ pub async fn refresh_workspace_ads(
                 campaigns = ads.campaigns.len(),
                 "ads mirror refreshed"
             );
+            crate::realtime::bump();
             Ok(ads)
         }
         Err(error) => {

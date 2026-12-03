@@ -43,7 +43,9 @@ pub enum ApiError {
     Unauthorized(String),
     Forbidden(String),
     Conflict(String),
+    PayloadTooLarge(String),
     TooManyRequests(String),
+    NotImplemented(String),
     Internal(String),
 }
 
@@ -63,8 +65,14 @@ impl ApiError {
     pub fn conflict(msg: &str) -> Self {
         Self::Conflict(msg.to_string())
     }
+    pub fn payload_too_large(msg: &str) -> Self {
+        Self::PayloadTooLarge(msg.to_string())
+    }
     pub fn too_many_requests(msg: &str) -> Self {
         Self::TooManyRequests(msg.to_string())
+    }
+    pub fn not_implemented(msg: &str) -> Self {
+        Self::NotImplemented(msg.to_string())
     }
     pub fn internal(msg: &str) -> Self {
         Self::Internal(msg.to_string())
@@ -79,7 +87,9 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", m),
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, "FORBIDDEN", m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m),
+            ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", m),
             ApiError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_REQUESTS", m),
+            ApiError::NotImplemented(m) => (StatusCode::NOT_IMPLEMENTED, "NOT_IMPLEMENTED", m),
             ApiError::Internal(m) => {
                 tracing::error!(error = %m, "internal server error");
                 (
@@ -116,12 +126,10 @@ where
             Ok(Json(value)) => Ok(AppJson(value)),
             Err(rejection) => {
                 let status = rejection.status();
-                let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                    "request body is too large".to_string()
-                } else {
-                    rejection_message(&rejection)
-                };
-                Err(ApiError::bad_request(&message))
+                if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    return Err(ApiError::payload_too_large("request body is too large"));
+                }
+                Err(ApiError::bad_request(&rejection_message(&rejection)))
             }
         }
     }

@@ -14,7 +14,11 @@ fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-pub async fn fetch_meta_ads(oauth: &OauthSettings, token: &str) -> Result<AdsData, String> {
+pub async fn fetch_meta_ads(
+    oauth: &OauthSettings,
+    token: &str,
+    previous: Option<&AdsData>,
+) -> Result<AdsData, String> {
     let fetched_at = now_secs();
     let accounts = fetch_ad_accounts(oauth, token)
         .await
@@ -24,6 +28,7 @@ pub async fn fetch_meta_ads(oauth: &OauthSettings, token: &str) -> Result<AdsDat
     let mut adsets: Vec<AdSet> = Vec::new();
     let mut ads: Vec<Ad> = Vec::new();
     let mut insights: Vec<AdInsight> = Vec::new();
+    let mut partial_errors: Vec<String> = Vec::new();
     for account in &accounts {
         match fetch_account_ads(oauth, token, account).await {
             Ok((mut c, mut s, mut a, mut i)) => {
@@ -33,10 +38,19 @@ pub async fn fetch_meta_ads(oauth: &OauthSettings, token: &str) -> Result<AdsDat
                 insights.append(&mut i);
             }
             Err(error) => {
-                // One account failing must not blank the others.
                 tracing::warn!(account = %account.id, %error, "ads fetch failed for account");
                 if let Some(hint) = permission_hint(&error) {
                     return Err(hint);
+                }
+                // Keep the previous mirror for this account instead of
+                // silently dropping its campaigns/spend on a transient error.
+                partial_errors.push(format!("{}: {error}", account.id));
+                if let Some(previous) = previous {
+                    let (mut c, mut s, mut a, mut i) = previous_for_account(previous, &account.id);
+                    campaigns.append(&mut c);
+                    adsets.append(&mut s);
+                    ads.append(&mut a);
+                    insights.append(&mut i);
                 }
             }
         }
@@ -54,8 +68,45 @@ pub async fn fetch_meta_ads(oauth: &OauthSettings, token: &str) -> Result<AdsDat
         ads,
         insights,
         audit: Vec::new(),
-        error: String::new(),
+        error: partial_errors.join("; "),
     })
+}
+
+/// Slices one account's previous mirror out of the whole-workspace data so a
+/// failed account can keep its last known campaigns, ad sets, ads and insights.
+fn previous_for_account(
+    previous: &AdsData,
+    account_id: &str,
+) -> (Vec<AdCampaign>, Vec<AdSet>, Vec<Ad>, Vec<AdInsight>) {
+    use std::collections::HashSet;
+
+    let campaigns: Vec<AdCampaign> = previous
+        .campaigns
+        .iter()
+        .filter(|campaign| campaign.account_id == account_id)
+        .cloned()
+        .collect();
+    let campaign_ids: HashSet<&str> = campaigns.iter().map(|c| c.id.as_str()).collect();
+    let adsets: Vec<AdSet> = previous
+        .adsets
+        .iter()
+        .filter(|adset| campaign_ids.contains(adset.campaign_id.as_str()))
+        .cloned()
+        .collect();
+    let adset_ids: HashSet<&str> = adsets.iter().map(|adset| adset.id.as_str()).collect();
+    let ads: Vec<Ad> = previous
+        .ads
+        .iter()
+        .filter(|ad| adset_ids.contains(ad.adset_id.as_str()))
+        .cloned()
+        .collect();
+    let insights: Vec<AdInsight> = previous
+        .insights
+        .iter()
+        .filter(|insight| campaign_ids.contains(insight.campaign_id.as_str()))
+        .cloned()
+        .collect();
+    (campaigns, adsets, ads, insights)
 }
 
 #[cfg(test)]
@@ -68,7 +119,7 @@ mod tests {
         let base = fake_full_graph().await;
         let mut oauth = OauthSettings::from_env();
         oauth.set_graph_base(&base);
-        let ads = fetch_meta_ads(&oauth, "token").await.unwrap();
+        let ads = fetch_meta_ads(&oauth, "token", None).await.unwrap();
 
         assert_eq!(ads.accounts.len(), 1);
         assert_eq!(ads.campaigns.len(), 1);
@@ -88,7 +139,7 @@ mod tests {
         let base = fake_permission_denied_graph().await;
         let mut oauth = OauthSettings::from_env();
         oauth.set_graph_base(&base);
-        let error = fetch_meta_ads(&oauth, "token").await.unwrap_err();
+        let error = fetch_meta_ads(&oauth, "token", None).await.unwrap_err();
         assert_eq!(error, "reconnect Meta to grant ads access");
     }
 }

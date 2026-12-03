@@ -22,7 +22,8 @@ async fn pool() -> Option<sqlx::PgPool> {
                  posts, post_platforms, ideas, hashtag_groups, metrics,
                  finance_entries, content_items, content_revisions, campaigns,
                  campaign_content, platform_connections, platform_tokens,
-                 media_assets, outbox_events, store_meta, app_state_snapshots
+                 review_links, media_assets, outbox_events, store_meta,
+                 app_state_snapshots
         CASCADE
         "#,
     )
@@ -65,6 +66,7 @@ fn normalize(bytes: &[u8]) -> Value {
         "workspaces",
         "content",
         "campaigns",
+        "reviews",
         "accounts",
     ] {
         if let Some(rows) = snapshot.get_mut(key).and_then(Value::as_array_mut) {
@@ -91,7 +93,28 @@ async fn snapshot_round_trips_through_normalized_tables() {
         return;
     };
 
-    let store = content_planner_server::store::Store::seed();
+    let mut store = content_planner_server::store::Store::seed();
+    // Review links used to exist only in the JSON snapshot; the normalized
+    // loader dropped them. Keep one in this round-trip so that cannot regress.
+    store
+        .reviews
+        .push(content_planner_server::model::ReviewLink {
+            id: "rl-test".into(),
+            token_hash: content_planner_server::store::session_key("review-token"),
+            workspace_id: content_planner_server::store::DEFAULT_WORKSPACE_ID.into(),
+            content_id: "c-welcome".into(),
+            created_by: "Round Trip".into(),
+            created_at: "2026-12-03T00:00:00Z".into(),
+            expires_at: "2027-12-03T00:00:00Z".into(),
+            revoked: false,
+            revoked_at: None,
+            allow_download: true,
+            comments: Vec::new(),
+            decision: None,
+            decision_note: String::new(),
+            decided_at: None,
+            decided_version: None,
+        });
     let original = store.snapshot_bytes().expect("serialize seed snapshot");
 
     repo::sync_snapshot(&pool, &original)
@@ -115,6 +138,7 @@ async fn snapshot_round_trips_through_normalized_tables() {
         "txns",
         "content",
         "campaigns",
+        "reviews",
     ] {
         assert_eq!(
             order(&original_value, key),
@@ -123,6 +147,7 @@ async fn snapshot_round_trips_through_normalized_tables() {
         );
     }
     assert_eq!(normalize(&original), normalize(&round_trip));
+    assert_eq!(loaded.reviews.len(), 1, "review links must survive a load");
 
     // Promoted columns (not just the JSON payload) must be populated.
     let email = loaded

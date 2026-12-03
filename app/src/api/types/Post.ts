@@ -9,4 +9,9 @@ year: number, topic: string, pillar: string, format: string, goal: string, date:
 /**
  * Always serialized (`lockedBy: null` when unlocked) — simpler for the frontend.
  */
-lockedBy: string | null, };
+lockedBy: string | null, 
+/**
+ * Immutable account key (email) for the lock holder. Display names may be
+ * changed or duplicated, so authorization must never compare them.
+ */
+lockedByKey?: string | null, };

@@ -22,6 +22,7 @@ fi
 PUBLIC_URL="${PUBLIC_URL%/}"
 ADMIN_PASSWORD="$(openssl rand -hex 16)"
 ADMIN_TOKEN="$(openssl rand -hex 24)"
+POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 
 umask 077
 cat > deploy/.env.vm <<ENV
@@ -29,6 +30,10 @@ cat > deploy/.env.vm <<ENV
 ADMIN_EMAIL=$ADMIN_EMAIL
 ADMIN_PASSWORD=$ADMIN_PASSWORD
 ADMIN_TOKEN=$ADMIN_TOKEN
+
+POSTGRES_USER=huuk
+POSTGRES_DB=huuk
+POSTGRES_PASSWORD=$POSTGRES_PASSWORD
 
 AUTH_REQUIRED=true
 ALLOW_REGISTRATION=false
@@ -49,6 +54,7 @@ echo "Created deploy/.env.vm"
 echo "Admin email : $ADMIN_EMAIL"
 echo "Password    : $ADMIN_PASSWORD"
 echo "Token       : $ADMIN_TOKEN"
+echo "Postgres pw : $POSTGRES_PASSWORD"
 echo
 echo "Save the password and token now. Change the password after first login."
 echo "Next: docker compose --env-file deploy/.env.vm -f deploy/docker-compose.vm.yml up -d --build"

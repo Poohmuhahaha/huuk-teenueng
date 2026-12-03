@@ -51,6 +51,7 @@ async fn auth_state(accounts: &[(&str, &str)]) -> (AppState, Vec<String>) {
                     username: email.replace('@', "-"),
                     email: (*email).into(),
                     password_hash: hash.clone(),
+                    email_verified: true,
                     plan: (*plan).into(),
                     last_active: None,
                 },

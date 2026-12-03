@@ -64,6 +64,15 @@
         Expires "0"
     }
 
+    # Client-side routes are served index.html by try_files; they must not be
+    # cached by browsers or intermediaries (the request path has no .html).
+    @spaShell {
+        not path /assets/* /api/* /healthz
+    }
+    header @spaShell {
+        Cache-Control "no-store"
+    }
+
     # 6. SPA routing fallback
     handle {
         root * {$FRONTEND_ROOT:/srv/dist}

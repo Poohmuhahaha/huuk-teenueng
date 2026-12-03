@@ -5,9 +5,9 @@ export type NewAccountBody = { name: string,
  * Unique sign-in handle. Generated from the email when omitted so older
  * admin clients keep working.
  */
-username: string, email: string, role: string, 
+username?: string | null, email: string, role: string, 
 /**
  * Optional initial password; when omitted the server generates one and
  * returns it once so the admin can hand it to the client.
  */
-password: string, };
+password?: string | null, };

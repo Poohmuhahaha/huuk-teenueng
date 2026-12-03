@@ -221,6 +221,9 @@ export const ContentRevisionSchema = z.object({
   seoDescription: z.string(),
   tags: z.array(z.string()),
   status: z.string(),
+  slug: z.string().nullable().optional(),
+  kind: z.string().nullable().optional(),
+  heroImageUrl: z.string().nullable().optional(),
 })
 const _checkContentRevision: AssertEqual<z.infer<typeof ContentRevisionSchema>, ContentRevision> = true
 void _checkContentRevision

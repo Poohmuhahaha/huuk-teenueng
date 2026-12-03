@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
-    response::Redirect,
+    http::{header, HeaderMap, HeaderValue},
+    response::{IntoResponse, Redirect, Response},
     Json,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -42,6 +42,23 @@ use crate::AppState;
 
 /// How long a pending `state` stays valid.
 pub const STATE_TTL_MIN: i64 = 10;
+
+/// Browser-binding cookie for the platform connect flow. Without it a valid
+/// `state` proves only that *some* server flow existed, which lets an attacker
+/// attach a victim's provider account to the attacker's workspace.
+pub(crate) const STATE_COOKIE: &str = "cp_platform_oauth_state";
+
+fn state_cookie(state: &str) -> String {
+    use axum_extra::extract::cookie::{Cookie, SameSite};
+    Cookie::build((STATE_COOKIE, state.to_string()))
+        .path("/api/oauth")
+        .http_only(true)
+        .secure(crate::handlers::cookie_secure())
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::minutes(STATE_TTL_MIN))
+        .build()
+        .to_string()
+}
 
 pub(crate) const GRAPH: &str = "https://graph.facebook.com/v26.0";
 
@@ -252,6 +269,10 @@ pub struct OAuthState {
     /// account into this workspace only.
     #[serde(default)]
     pub workspace_id: String,
+    /// Account that started the flow. The callback requires the same browser
+    /// session (when auth is on), in addition to the state cookie.
+    #[serde(default)]
+    pub account: String,
 }
 
 /// An unfinished OAuth connect: the provider returned several connectable
@@ -276,6 +297,7 @@ impl OAuthState {
             platform: platform.to_string(),
             created: Utc::now(),
             workspace_id: workspace_id.to_string(),
+            account: String::new(),
         }
     }
 }
@@ -320,12 +342,13 @@ pub async fn start(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(platform): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let p = provider(&platform).ok_or_else(|| ApiError::not_found("unknown platform"))?;
     let mut store = s.write().await;
     crate::handlers::require_perm(&mut store, &headers, "platforms.manage")?;
     // The account lands in the workspace that started the flow.
     let workspace_id = crate::handlers::active_workspace_id(&store, &headers)?;
+    let account = crate::handlers::current_account(&store, &headers).unwrap_or_default();
     store.prune_ephemeral();
     let Some(client_id) = store.oauth.credentials(p).map(|(id, _)| id.to_string()) else {
         if !mock_flow_allowed(&store) {
@@ -333,7 +356,7 @@ pub async fn start(
                 "OAuth is disabled: provider credentials are not configured",
             ));
         }
-        return Ok(Json(json!({ "mode": "mock" })));
+        return Ok(Json(json!({ "mode": "mock" })).into_response());
     };
     let state = format!("st-{}", random_hex(16));
     store.oauth_states.insert(
@@ -342,6 +365,7 @@ pub async fn start(
             platform: p.id.to_string(),
             created: Utc::now(),
             workspace_id,
+            account,
         },
     );
     let redirect_uri = store.oauth.callback_url(p);
@@ -358,7 +382,11 @@ pub async fn start(
             q.append_pair(k, v);
         }
     }
-    Ok(Json(json!({ "mode": "redirect", "url": url.to_string() })))
+    let mut response = Json(json!({ "mode": "redirect", "url": url.to_string() })).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&state_cookie(&state)) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -373,6 +401,7 @@ pub struct CallbackQuery {
 pub async fn callback(
     State(s): State<AppState>,
     Path(platform): Path<String>,
+    headers: HeaderMap,
     AppQuery(q): AppQuery<CallbackQuery>,
 ) -> Result<Redirect, ApiError> {
     let p = provider(&platform).ok_or_else(|| ApiError::not_found("unknown platform"))?;
@@ -386,6 +415,14 @@ pub async fn callback(
             .state
             .clone()
             .ok_or_else(|| ApiError::bad_request("missing state"))?;
+        // The state must belong to this browser, not just to the server. This
+        // blocks an attacker-supplied authorize URL from attaching the
+        // victim's provider account to the attacker's workspace.
+        if crate::handlers::cookie_value(&headers, STATE_COOKIE) != Some(state.as_str()) {
+            return Err(ApiError::bad_request(
+                "OAuth state does not match this browser",
+            ));
+        }
         let entry = store
             .oauth_states
             .get(&state)
@@ -397,6 +434,18 @@ pub async fn callback(
         if Utc::now() - entry.created > ChronoDuration::minutes(STATE_TTL_MIN) {
             store.oauth_states.remove(&state);
             return Err(ApiError::bad_request("state expired"));
+        }
+        // Belt-and-braces: when auth is on, the callback browser must still be
+        // the same signed-in account that started the flow.
+        if store.setup.auth_required
+            && !entry.account.is_empty()
+            && crate::handlers::current_account(&store, &headers)
+                .as_deref()
+                .is_none_or(|email| !email.eq_ignore_ascii_case(&entry.account))
+        {
+            return Err(ApiError::forbidden(
+                "this OAuth flow was started by a different account",
+            ));
         }
         store.oauth_states.remove(&state);
         let workspace_id = entry.workspace_id.clone();
@@ -416,7 +465,7 @@ pub async fn callback(
     };
 
     enum Outcome {
-        Accounts(Vec<Account>, String, Option<i64>),
+        Accounts(Vec<Account>, String, Option<i64>, String, Option<i64>),
         MockConnected,
         Failed(String),
     }
@@ -425,9 +474,15 @@ pub async fn callback(
         Outcome::Failed(q.error_description.clone().unwrap_or(err))
     } else if oauth.configured(p) {
         match exchange_code(p, &oauth, q.code.as_deref().unwrap_or_default()).await {
-            Ok((access_token, expires_in)) => {
+            Ok((access_token, expires_in, refresh_token, refresh_expires)) => {
                 match fetch_accounts(p, &oauth, &access_token).await {
-                    Ok(accounts) => Outcome::Accounts(accounts, access_token, expires_in),
+                    Ok(accounts) => Outcome::Accounts(
+                        accounts,
+                        access_token,
+                        expires_in,
+                        refresh_token,
+                        refresh_expires,
+                    ),
                     Err(e) => Outcome::Failed(e),
                 }
             }
@@ -445,7 +500,7 @@ pub async fn callback(
     // pulled once the store lock is released.
     let mut refresh_after: Option<String> = None;
     match outcome {
-        Outcome::Accounts(accounts, token, expires_in) => {
+        Outcome::Accounts(accounts, token, expires_in, refresh_token, refresh_expires) => {
             let mut store = s.write().await;
             if store.workspace(&workspace_id).is_none() {
                 tracing::warn!(
@@ -465,6 +520,20 @@ pub async fn callback(
                     // the Page token for Page content — fetched without the lock.
                     store.set_platform_token(&workspace_id, p.id, &token);
                     store.set_platform_token(&workspace_id, &format!("{}#user", p.id), &token);
+                    if !refresh_token.is_empty() {
+                        store.set_platform_token(
+                            &workspace_id,
+                            &format!("{}#refresh", p.id),
+                            &refresh_token,
+                        );
+                        if let Some(secs) = refresh_expires {
+                            store.set_platform_token(
+                                &workspace_id,
+                                &format!("{}#refresh_expires", p.id),
+                                &secs.to_string(),
+                            );
+                        }
+                    }
                     let page_id = store
                         .workspace(&workspace_id)
                         .and_then(|w| w.connections.iter().find(|c| c.id == p.id))
@@ -908,6 +977,24 @@ fn provider_failure(status: reqwest::StatusCode, body: &Value, fallback: &str) -
     format!("HTTP {status}: {detail}")
 }
 
+/// TikTok v2 always returns an `error` object — success is `code: "ok"`.
+/// Treating the presence of the object as a failure rejected every successful
+/// request.
+fn tiktok_failure(status: reqwest::StatusCode, body: &Value) -> Option<String> {
+    let code = body
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if code.is_empty() || code.eq_ignore_ascii_case("ok") {
+        return None;
+    }
+    Some(format!(
+        "account error: {}",
+        provider_failure(status, body, "unknown TikTok error")
+    ))
+}
+
 /// Turns internal OAuth failure reasons into actionable guidance for the app
 /// banner. Provider bodies never reach the user: known internal failures pass
 /// through, everything else becomes a generic retry message.
@@ -1111,7 +1198,7 @@ async fn exchange_code(
     p: &Provider,
     oauth: &OauthSettings,
     code: &str,
-) -> Result<(String, Option<i64>), String> {
+) -> Result<(String, Option<i64>, String, Option<i64>), String> {
     if code.trim().is_empty() {
         return Err("missing authorization code".into());
     }
@@ -1164,12 +1251,25 @@ async fn exchange_code(
             )
         })?;
     let expires = body.get("expires_in").and_then(Value::as_i64);
+    // Google/TikTok rotate refresh tokens; keep them so a connection can be
+    // renewed instead of dying when the access token expires (~1h / ~2h).
+    let refresh_token = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let refresh_expires = body
+        .get("refresh_expires_in")
+        .or_else(|| body.get("refresh_token_expires_in"))
+        .and_then(Value::as_i64);
 
     // Meta: trade the short-lived token for a long-lived one. Failure is not
     // fatal (the short token still works for a while), but it must be visible.
     if p.cred_key == "meta" {
         match exchange_long_lived(p, oauth, &short).await {
-            Ok((long, long_expires)) => return Ok((long, long_expires.or(expires))),
+            Ok((long, long_expires)) => {
+                return Ok((long, long_expires.or(expires), String::new(), None))
+            }
             Err(error) => {
                 tracing::warn!(
                     error = %redact_secrets(&error),
@@ -1178,7 +1278,7 @@ async fn exchange_code(
             }
         }
     }
-    Ok((short, expires))
+    Ok((short, expires, refresh_token, refresh_expires))
 }
 
 /// Real expiry date for a token with `expires_in` seconds (Meta's long-lived
@@ -1301,7 +1401,9 @@ async fn fetch_accounts(
             let response = oauth
                 .client
                 .get("https://open.tiktokapis.com/v2/user/info/")
-                .query(&[("fields", "open_id,display_name,username")])
+                // `username` needs the `user.info.profile` scope; that scope is
+                // not requested, so only ask for fields the grant covers.
+                .query(&[("fields", "open_id,display_name")])
                 .bearer_auth(access_token)
                 .send()
                 .await
@@ -1311,25 +1413,19 @@ async fn fetch_accounts(
                 .json()
                 .await
                 .map_err(|_| format!("account response was not JSON (HTTP {status})"))?;
-            if body.get("error").is_some() {
-                return Err(format!(
-                    "account error: {}",
-                    provider_failure(status, &body, "unknown TikTok error")
-                ));
+            if let Some(message) = tiktok_failure(status, &body) {
+                return Err(message);
             }
             let user = body
                 .get("data")
                 .and_then(|d| d.get("user"))
                 .ok_or("no TikTok user in response")?;
-            let username = user.get("username").and_then(Value::as_str).unwrap_or("");
             let display = user
                 .get("display_name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             Ok(vec![Account {
-                handle: if !username.is_empty() {
-                    format!("@{username}")
-                } else if !display.is_empty() {
+                handle: if !display.is_empty() {
                     display.to_string()
                 } else {
                     "TikTok account".into()
@@ -1380,17 +1476,26 @@ async fn store_page_token(
 }
 
 fn apply_account(store: &mut Store, workspace_id: &str, p: &Provider, account: Account) {
-    if let Some(c) = store
-        .workspace_mut(workspace_id)
-        .and_then(|w| w.connections.iter_mut().find(|c| c.id == p.id))
-    {
-        c.status = "connected".into();
-        c.handle = account.handle;
-        c.external_id = account.external_id;
-        c.scopes = account.scopes;
-        c.token_type = account.token_type;
-        c.expires_at = account.expires_at;
-        c.last_sync = Some(stamp());
+    if let Some(workspace) = store.workspace_mut(workspace_id) {
+        // Connecting a different Page/account must not inherit the previous
+        // account's write permission.
+        let different_account = workspace
+            .connections
+            .iter()
+            .find(|c| c.id == p.id)
+            .is_some_and(|c| !c.external_id.is_empty() && c.external_id != account.external_id);
+        if different_account {
+            workspace.ads_manage = false;
+        }
+        if let Some(c) = workspace.connections.iter_mut().find(|c| c.id == p.id) {
+            c.status = "connected".into();
+            c.handle = account.handle;
+            c.external_id = account.external_id;
+            c.scopes = account.scopes;
+            c.token_type = account.token_type;
+            c.expires_at = account.expires_at;
+            c.last_sync = Some(stamp());
+        }
     }
 }
 
@@ -1554,9 +1659,12 @@ mod tests {
         oauth.set_graph_base(&fake_token_graph().await);
         oauth.set_credentials("meta", "app-id", "app-secret");
         let p = provider("meta").unwrap();
-        let (token, expires) = exchange_code(p, &oauth, "the-code").await.unwrap();
+        let (token, expires, refresh, refresh_expires) =
+            exchange_code(p, &oauth, "the-code").await.unwrap();
         assert_eq!(token, "long-user-token");
         assert_eq!(expires, Some(5_183_944), "long-lived expiry from Meta");
+        assert!(refresh.is_empty(), "Meta has no refresh token");
+        assert_eq!(refresh_expires, None);
     }
 
     #[tokio::test]
@@ -1654,9 +1762,15 @@ mod tests {
                 OAuthState::new("tiktok", "ws-deleted-mid-flow"),
             );
         }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("cp_platform_oauth_state=st-gone"),
+        );
         let result = callback(
             State(state.clone()),
             Path("tiktok".into()),
+            headers,
             AppQuery(CallbackQuery {
                 code: Some("demo".into()),
                 state: Some("st-gone".into()),

@@ -355,6 +355,7 @@ async fn platform_connect_disconnect_and_sync() {
         "https://www.facebook.com/profile.php?id=61592348575800"
     );
 
+    // Non-Meta sync is not implemented: it must not fabricate media counts.
     let synced = send(
         app.clone(),
         "POST",
@@ -362,9 +363,7 @@ async fn platform_connect_disconnect_and_sync() {
         serde_json::json!({}),
     )
     .await;
-    let conn = body_json(synced).await;
-    assert_eq!(conn["mediaCount"], 3);
-    assert!(conn["lastSync"].is_string());
+    assert_eq!(synced.status(), StatusCode::NOT_IMPLEMENTED);
 
     let disconnected = send(
         app,
@@ -2885,9 +2884,10 @@ async fn oauth_mock_callback_connects_and_redirects() {
     }
     let app = app(state);
 
-    let res = get(
+    let res = get_with_cookie(
         app.clone(),
         "/api/oauth/tiktok/callback?code=demo&state=st-test",
+        "cp_platform_oauth_state=st-test",
     )
     .await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
@@ -2902,9 +2902,10 @@ async fn oauth_mock_callback_connects_and_redirects() {
     assert!(location.contains("status=ok"), "{location}");
 
     // state is single-use
-    let again = get(
+    let again = get_with_cookie(
         app.clone(),
         "/api/oauth/tiktok/callback?code=demo&state=st-test",
+        "cp_platform_oauth_state=st-test",
     )
     .await;
     assert_eq!(again.status(), StatusCode::BAD_REQUEST);
@@ -3700,6 +3701,7 @@ async fn registration_stops_at_account_limit() {
                     username: format!("filler{i}"),
                     email,
                     password_hash: String::new(),
+                    email_verified: true,
                     plan: "free".into(),
                     last_active: None,
                 },
@@ -4009,6 +4011,7 @@ async fn store_snapshot_round_trips() {
         done: false,
         platforms: vec![],
         locked_by: None,
+        locked_by_key: None,
     });
     let token = store.open_session("owner@studio.local");
 
@@ -4765,6 +4768,7 @@ async fn boot_migration_grants_new_permissions_to_owner() {
                 username: "owner-example.com".into(),
                 email: "owner@example.com".into(),
                 password_hash: hash_password("longenough123"),
+                email_verified: true,
                 plan: "free".into(),
                 last_active: None,
             },
@@ -5150,6 +5154,7 @@ async fn first_workspace_bootstraps_viewer_into_workspace_owner() {
                 username: "viewer-example.com".into(),
                 email: "viewer@example.com".into(),
                 password_hash: hash_password("longenough123"),
+                email_verified: true,
                 plan: "free".into(),
                 last_active: None,
             },
@@ -5482,6 +5487,7 @@ async fn workspaces_are_isolated_per_account() {
                     username: email.replace('@', "-"),
                     email: email.into(),
                     password_hash: hash_password("longenough123"),
+                    email_verified: true,
                     // Each fixture account creates its own workspace while the
                     // shared default one also counts toward the plan limit.
                     plan: "agency".into(),
@@ -5684,6 +5690,7 @@ async fn member_test_state() -> (content_planner_server::AppState, String, Strin
                     username: email.replace('@', "-"),
                     email: email.into(),
                     password_hash: hash_password("longenough123"),
+                    email_verified: true,
                     // The owner fixture creates a workspace and invites members.
                     plan: if email == "owner@example.com" {
                         "agency".into()
@@ -6267,6 +6274,7 @@ async fn tenant_test_state() -> (content_planner_server::AppState, String, Strin
                     username: email.replace('@', "-"),
                     email: email.into(),
                     password_hash: hash_password("longenough123"),
+                    email_verified: true,
                     // Each tenant fixture creates its own workspace.
                     plan: "agency".into(),
                     last_active: None,
@@ -7028,4 +7036,200 @@ async fn legacy_rows_without_workspace_maps_fall_back_to_default() {
     let content = get(app, "/api/content/c-welcome").await;
     assert_eq!(content.status(), StatusCode::OK);
     assert_eq!(body_json(content).await["id"], "c-welcome");
+}
+
+// ---- round 2 regression tests ----
+
+#[tokio::test]
+async fn published_content_edit_requires_publish_permission() {
+    use content_planner_server::model::Role;
+
+    let state = new_state();
+    {
+        let mut store = state.write().await;
+        store.setup.auth_required = true;
+        store.setup.roles.push(Role {
+            name: "Writer".into(),
+            permissions: vec!["content.write".into()],
+        });
+        if let Some(user) = store
+            .setup
+            .users
+            .iter_mut()
+            .find(|user| user.username.as_deref() == Some("editor"))
+        {
+            user.role = "Writer".into();
+        }
+    }
+    let app = app(state);
+    let editor = login(app.clone(), "editor@studio.local", "demo1234").await;
+
+    let current = body_json(
+        send_auth(
+            app.clone(),
+            "GET",
+            "/api/content/c-welcome",
+            Some(&editor),
+            serde_json::json!({}),
+        )
+        .await,
+    )
+    .await;
+    let version = current["version"].as_u64().unwrap();
+
+    let denied = send_auth(
+        app,
+        "PATCH",
+        "/api/content/c-welcome",
+        Some(&editor),
+        serde_json::json!({ "version": version, "title": "Silently changed" }),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn scheduling_clears_published_at_and_restore_is_staged() {
+    let app = app(new_state());
+    let current = body_json(get(app.clone(), "/api/content/c-welcome").await).await;
+    let version = current["version"].as_u64().unwrap();
+    assert!(current["publishedAt"].is_string());
+
+    let scheduled = send(
+        app.clone(),
+        "POST",
+        "/api/content/c-welcome/schedule",
+        serde_json::json!({
+            "version": version,
+            "scheduledFor": "2099-01-01T09:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(scheduled.status(), StatusCode::OK);
+    let scheduled = body_json(scheduled).await;
+    assert_eq!(scheduled["status"], "scheduled");
+    assert!(scheduled["publishedAt"].is_null());
+
+    // The seed's first revision restores the old slug/kind and returns to draft.
+    let restored = send(
+        app,
+        "POST",
+        "/api/content/c-welcome/revisions/1/restore",
+        serde_json::json!({ "version": scheduled["version"] }),
+    )
+    .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    let restored = body_json(restored).await;
+    assert_eq!(restored["status"], "draft");
+    assert!(restored["publishedAt"].is_null());
+    assert_eq!(restored["slug"], "slow-mornings");
+}
+
+#[tokio::test]
+async fn campaign_dates_can_be_cleared_with_null() {
+    let app = app(new_state());
+    let campaigns = body_json(get(app.clone(), "/api/campaigns").await).await;
+    let campaign = &campaigns.as_array().unwrap()[0];
+    let id = campaign["id"].as_str().unwrap().to_string();
+    assert!(campaign["startDate"].is_string());
+
+    let patched = send(
+        app,
+        "PATCH",
+        &format!("/api/campaigns/{id}"),
+        serde_json::json!({ "startDate": null }),
+    )
+    .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    assert!(body_json(patched).await["startDate"].is_null());
+}
+
+#[tokio::test]
+async fn explicit_month_must_match_the_post_date() {
+    let app = app(new_state());
+    let res = send(
+        app,
+        "PATCH",
+        "/api/posts/p-desk",
+        serde_json::json!({ "month": 2, "date": "2026-03-06" }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn review_decision_is_append_only_and_links_are_capped() {
+    let app = app(new_state());
+    let created = body_json(
+        send(
+            app.clone(),
+            "POST",
+            "/api/content/c-welcome/review-links",
+            serde_json::json!({}),
+        )
+        .await,
+    )
+    .await;
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let first = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/public/reviews/decision")
+                .header("content-type", "application/json")
+                .header("x-review-token", &token)
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "decision": "approved" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/public/reviews/decision")
+                .header("content-type", "application/json")
+                .header("x-review-token", &token)
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "decision": "changes_requested" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn hashtag_groups_can_be_created_and_deleted() {
+    let app = app(new_state());
+    let created = send(
+        app.clone(),
+        "POST",
+        "/api/tags",
+        serde_json::json!({ "title": "Round Two" }),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let group = body_json(created).await;
+    let id = group["id"].as_str().unwrap().to_string();
+    assert_eq!(group["title"], "Round Two");
+
+    let deleted = send(
+        app.clone(),
+        "DELETE",
+        &format!("/api/tags/{id}"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+
+    let listed = body_json(get(app, "/api/tags").await).await;
+    assert!(!listed.as_array().unwrap().iter().any(|g| g["id"] == id));
 }

@@ -17,6 +17,7 @@ pub(crate) struct ManageContext {
 pub(crate) fn manage_context(
     store: &mut crate::store::Store,
     workspace_id: &str,
+    requested_account: Option<&str>,
 ) -> Result<ManageContext, String> {
     let workspace = store
         .workspace(workspace_id)
@@ -24,12 +25,26 @@ pub(crate) fn manage_context(
     if !workspace.ads_manage {
         return Err("turn on campaign management for this workspace first".into());
     }
-    let account_id = workspace
-        .ads
-        .accounts
-        .first()
-        .map(|a| a.id.clone())
-        .ok_or_else(|| "sync Meta Ads first".to_string())?;
+    // Use the account the caller selected (it must be in this workspace's
+    // mirror); fall back to the first account for older clients.
+    let account_id = match requested_account.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(requested) => workspace
+            .ads
+            .accounts
+            .iter()
+            .find(|account| account.id == requested)
+            .map(|account| account.id.clone())
+            .ok_or_else(|| {
+                "the selected ad account is not in this workspace's mirror — sync Meta Ads first"
+                    .to_string()
+            })?,
+        None => workspace
+            .ads
+            .accounts
+            .first()
+            .map(|account| account.id.clone())
+            .ok_or_else(|| "sync Meta Ads first".to_string())?,
+    };
     let token = meta_user_token(store, workspace_id).ok_or_else(|| {
         "reconnect Meta to grant access — the stored token is missing".to_string()
     })?;
@@ -62,7 +77,7 @@ pub(crate) async fn begin_write(
     if !known_campaign(&store, workspace_id, campaign_id) {
         return Err("campaign not found in this workspace's mirror".into());
     }
-    manage_context(&mut store, workspace_id)
+    manage_context(&mut store, workspace_id, None)
 }
 
 /// Records one management action in the workspace audit trail (newest first).

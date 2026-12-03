@@ -25,6 +25,13 @@ pub async fn fetch_ad_accounts(
         token,
     )
     .await?;
+    if body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err("ad accounts response is missing its data array".into());
+    }
     let mut accounts: Vec<AdAccount> = rows(&body, "data")
         .iter()
         .filter_map(parse_ad_account)
@@ -33,7 +40,7 @@ pub async fn fetch_ad_accounts(
     if accounts.is_empty() {
         // Business-owned accounts are omitted from /me/adaccounts without this
         // fallback (the same limitation we hit with Pages).
-        if let Ok(businesses) = graph_get(
+        let businesses = graph_get(
             base,
             oauth,
             "/me/businesses",
@@ -46,20 +53,18 @@ pub async fn fetch_ad_accounts(
             ],
             token,
         )
-        .await
-        {
-            for business in rows(&businesses, "data") {
-                for key in ["owned_ad_accounts", "client_ad_accounts"] {
-                    if let Some(list) = business.get(key).and_then(|v| v.get("data")) {
-                        if let Some(list) = list.as_array() {
-                            accounts.extend(list.iter().filter_map(parse_ad_account));
-                        }
+        .await?;
+        for business in rows(&businesses, "data") {
+            for key in ["owned_ad_accounts", "client_ad_accounts"] {
+                if let Some(list) = business.get(key).and_then(|v| v.get("data")) {
+                    if let Some(list) = list.as_array() {
+                        accounts.extend(list.iter().filter_map(parse_ad_account));
                     }
                 }
             }
-            accounts.sort_by(|a, b| a.id.cmp(&b.id));
-            accounts.dedup_by(|a, b| a.id == b.id);
         }
+        accounts.sort_by(|a, b| a.id.cmp(&b.id));
+        accounts.dedup_by(|a, b| a.id == b.id);
     }
     accounts.truncate(KEEP_ACCOUNTS);
     Ok(accounts)
@@ -96,5 +101,22 @@ mod tests {
             fetch_error_hint(error),
             "reconnect Meta to grant ads access"
         );
+    }
+    #[tokio::test]
+    async fn missing_data_array_is_an_error_not_an_empty_mirror() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/me/adaccounts",
+            get(|| async { Json(serde_json::json!({})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut oauth = OauthSettings::from_env();
+        oauth.set_graph_base(&format!("http://{addr}"));
+        let error = fetch_ad_accounts(&oauth, "token").await.unwrap_err();
+        assert!(error.contains("missing its data array"), "{error}");
     }
 }

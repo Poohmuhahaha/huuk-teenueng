@@ -35,6 +35,11 @@ pub struct Post {
     pub platforms: Vec<String>,
     /// Always serialized (`lockedBy: null` when unlocked) — simpler for the frontend.
     pub locked_by: Option<String>,
+    /// Immutable account key (email) for the lock holder. Display names may be
+    /// changed or duplicated, so authorization must never compare them.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub locked_by_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -930,8 +935,13 @@ pub struct CampaignPatch {
     pub name: Option<String>,
     pub objective: Option<String>,
     pub status: Option<String>,
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
+    /// Double option: absent = keep, `null` = clear, value = set.
+    #[serde(default, deserialize_with = "double_option")]
+    #[ts(type = "string | null")]
+    pub start_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[ts(type = "string | null")]
+    pub end_date: Option<Option<String>>,
     pub platforms: Option<Vec<String>>,
     pub pillars: Option<Vec<String>>,
     pub hashtags: Option<Vec<String>>,
@@ -971,6 +981,17 @@ pub struct ContentRevision {
     pub seo_description: String,
     pub tags: Vec<String>,
     pub status: String,
+    /// Older revisions predate these fields; restoring one keeps the current
+    /// value when the snapshot does not carry it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub hero_image_url: Option<String>,
 }
 
 /// Lightweight list row (no body/revisions) for the studio sidebar.
@@ -1049,6 +1070,10 @@ pub struct ReviewLink {
     pub expires_at: String,
     #[serde(default)]
     pub revoked: bool,
+    /// When the link was revoked (retention is measured from here, not from
+    /// creation, so old links are not pruned immediately after revocation).
+    #[serde(default)]
+    pub revoked_at: Option<String>,
     #[serde(default)]
     pub allow_download: bool,
     #[serde(default)]
@@ -1060,6 +1085,10 @@ pub struct ReviewLink {
     pub decision_note: String,
     #[serde(default)]
     pub decided_at: Option<String>,
+    /// Content version the decision applied to. A newer version means the
+    /// approval is stale and must not be treated as approval of the edit.
+    #[serde(default)]
+    pub decided_version: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, TS)]
@@ -1159,11 +1188,13 @@ pub struct NewAccountBody {
     /// Unique sign-in handle. Generated from the email when omitted so older
     /// admin clients keep working.
     #[serde(default)]
-    pub username: String,
+    #[ts(optional = nullable)]
+    pub username: Option<String>,
     pub email: String,
     pub role: String,
     /// Optional initial password; when omitted the server generates one and
     /// returns it once so the admin can hand it to the client.
     #[serde(default)]
-    pub password: String,
+    #[ts(optional = nullable)]
+    pub password: Option<String>,
 }

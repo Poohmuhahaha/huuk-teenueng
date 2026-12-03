@@ -36,6 +36,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migration:
+        condition: service_completed_successfully
     ports:
       # Loopback only. Cloudflare Tunnel (container or host) reaches the app
       # over the compose network / localhost; nothing is exposed publicly.
@@ -48,6 +50,29 @@ services:
       timeout: 5s
       start_period: 15s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # One-off migration runner. `AUTO_MIGRATE=0` is the default, so a fresh
+  # database must be migrated by this service before the app starts.
+  migration:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.app
+    image: huuk:${HUUK_IMAGE_TAG:-local}
+    container_name: huuk-migrate
+    command: ["--run-migrations-only"]
+    restart: "no"
+    env_file:
+      - .env.vm
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-huuk}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env.vm}@postgres:5432/${POSTGRES_DB:-huuk}
+    depends_on:
+      postgres:
+        condition: service_healthy
     logging:
       driver: json-file
       options:

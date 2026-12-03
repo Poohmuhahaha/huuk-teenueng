@@ -46,12 +46,16 @@ async fn graph_get(
         .query(&[("access_token", token)])
         .send()
         .await
-        .map_err(|e| format!("graph request failed: {e}"))?;
+        // The token is a query parameter; never let it reach an error string
+        // that gets logged, persisted on the workspace, or sent to the app.
+        .map_err(|e| format!("graph request failed: {}", e.without_url()))?;
     let status = res.status();
-    let body: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("graph response was not JSON ({status}): {e}"))?;
+    let body: Value = res.json().await.map_err(|e| {
+        format!(
+            "graph response was not JSON ({status}): {}",
+            e.without_url()
+        )
+    })?;
     if let Some(err) = body.get("error") {
         let msg = err
             .get("message")
@@ -99,6 +103,22 @@ pub fn parse_clicks(value: Option<&Value>) -> (u64, u64) {
         .map(|(_, v)| *v)
         .sum();
     (total, link)
+}
+
+/// Sums a `period=day` insight series (Meta returns one value per day).
+fn insight_sum(body: &Value, metric: &str) -> Option<u64> {
+    let values = body
+        .get("data")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|row| row.get("name").and_then(Value::as_str) == Some(metric))
+        .and_then(|row| row.get("values"))
+        .and_then(Value::as_array)?;
+    let mut total = 0u64;
+    for value in values {
+        total = total.saturating_add(as_u64(value.get("value")));
+    }
+    Some(total)
 }
 
 /// Reads one metric out of a multi-metric insights response.
@@ -244,7 +264,13 @@ pub fn parse_ig_media(media: &Value, fetched_at: i64) -> Option<LivePost> {
         return None;
     }
     let kind = match str_of(media, "media_type") {
-        "VIDEO" => "reel",
+        "VIDEO" => {
+            if str_of(media, "media_product_type") == "REELS" {
+                "reel"
+            } else {
+                "video"
+            }
+        }
         "CAROUSEL_ALBUM" => "carousel",
         _ => "photo",
     };
@@ -303,6 +329,7 @@ pub async fn fetch_meta(
     oauth: &OauthSettings,
     token: &str,
     page_id: &str,
+    previous: Option<&LiveData>,
 ) -> Result<LiveData, String> {
     let base = oauth.graph_base.as_str();
     let fetched_at = now_secs();
@@ -345,11 +372,12 @@ pub async fn fetch_meta(
         token,
     )
     .await?;
-    if let Some(rows) = feed.get("data").and_then(Value::as_array) {
-        for row in rows {
-            if let Some(post) = parse_fb_post(row, fetched_at) {
-                posts.push(post);
-            }
+    let Some(rows) = feed.get("data").and_then(Value::as_array) else {
+        return Err("graph feed response is missing its data array".into());
+    };
+    for row in rows {
+        if let Some(post) = parse_fb_post(row, fetched_at) {
+            posts.push(post);
         }
     }
 
@@ -362,7 +390,7 @@ pub async fn fetch_meta(
             &[
                 (
                     "fields",
-                    "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count",
+                    "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count",
                 ),
                 ("limit", "25"),
             ],
@@ -371,17 +399,27 @@ pub async fn fetch_meta(
         .await
         {
             Ok(media) => {
-                if let Some(rows) = media.get("data").and_then(Value::as_array) {
-                    for row in rows {
-                        if let Some(post) = parse_ig_media(row, fetched_at) {
-                            posts.push(post);
+                match media.get("data").and_then(Value::as_array) {
+                    Some(rows) => {
+                        for row in rows {
+                            if let Some(post) = parse_ig_media(row, fetched_at) {
+                                posts.push(post);
+                            }
                         }
+                    }
+                    None => {
+                        // Malformed response: keep the previous Instagram
+                        // mirror instead of silently erasing it.
+                        tracing::warn!("instagram media response is missing its data array");
+                        keep_previous_instagram(previous, &mut posts);
                     }
                 }
             }
             Err(error) => {
-                // The Page mirror is still useful without Instagram.
+                // The Page mirror is still useful without Instagram, but the
+                // old Instagram posts must not disappear on a transient error.
                 tracing::warn!(%error, "instagram media fetch failed");
+                keep_previous_instagram(previous, &mut posts);
             }
         }
     }
@@ -390,8 +428,16 @@ pub async fn fetch_meta(
     posts.truncate(KEEP_LIMIT);
 
     // Page-level insights for the account card (best-effort: the metrics Meta
-    // still exposes for the new Pages experience).
+    // still exposes for the new Pages experience). A failed call keeps the
+    // previous numbers rather than resetting them to zero.
+    let previous_meta = previous.and_then(|live| {
+        live.accounts
+            .iter()
+            .find(|account| account.platform == "meta")
+            .cloned()
+    });
     if let Some(account) = accounts.iter_mut().find(|a| a.platform == "meta") {
+        let mut page_insights_ok = false;
         if let Ok(body) = graph_get(
             base,
             oauth,
@@ -407,19 +453,23 @@ pub async fn fetch_meta(
         )
         .await
         {
-            account.engagements = insight_of(&body, "page_post_engagements")
-                .map(|v| as_u64(Some(&v)))
-                .unwrap_or(0);
-            account.page_views = insight_of(&body, "page_views_total")
-                .map(|v| as_u64(Some(&v)))
-                .unwrap_or(0);
-            account.video_views = insight_of(&body, "page_video_views")
-                .map(|v| as_u64(Some(&v)))
-                .unwrap_or(0);
+            page_insights_ok = true;
+            account.engagements = insight_sum(&body, "page_post_engagements").unwrap_or(0);
+            account.page_views = insight_sum(&body, "page_views_total").unwrap_or(0);
+            account.video_views = insight_sum(&body, "page_video_views").unwrap_or(0);
             if let Some(follows) = insight_of(&body, "page_follows") {
                 account.followers = account.followers.max(as_u64(Some(&follows)));
             }
         }
+        if !page_insights_ok {
+            if let Some(previous) = &previous_meta {
+                account.engagements = previous.engagements;
+                account.page_views = previous.page_views;
+                account.video_views = previous.video_views;
+                account.followers = account.followers.max(previous.followers);
+            }
+        }
+        let mut follow_insights_ok = false;
         if let Ok(body) = graph_get(
             base,
             oauth,
@@ -435,13 +485,15 @@ pub async fn fetch_meta(
         )
         .await
         {
-            let gained = insight_of(&body, "page_daily_follows_unique")
-                .map(|v| as_u64(Some(&v)))
-                .unwrap_or(0) as i64;
-            let lost = insight_of(&body, "page_daily_unfollows_unique")
-                .map(|v| as_u64(Some(&v)))
-                .unwrap_or(0) as i64;
+            follow_insights_ok = true;
+            let gained = insight_sum(&body, "page_daily_follows_unique").unwrap_or(0) as i64;
+            let lost = insight_sum(&body, "page_daily_unfollows_unique").unwrap_or(0) as i64;
             account.net_follows = gained - lost;
+        }
+        if !follow_insights_ok {
+            if let Some(previous) = &previous_meta {
+                account.net_follows = previous.net_follows;
+            }
         }
     }
 
@@ -509,7 +561,14 @@ pub async fn fetch_meta(
             )
             .await;
         }
-        let Ok(body) = body else { continue };
+        let Ok(body) = body else {
+            if let Some(previous) = previous
+                .and_then(|live| live.posts.iter().find(|candidate| candidate.id == post.id))
+            {
+                carry_post_metrics(post, previous);
+            }
+            continue;
+        };
         post.reactions =
             parse_count_map(insight_of(&body, "post_reactions_by_type_total").as_ref());
         let (clicks, link_clicks) = parse_clicks(insight_of(&body, "post_clicks_by_type").as_ref());
@@ -531,6 +590,32 @@ pub async fn fetch_meta(
         posts,
         error: String::new(),
     })
+}
+
+/// Re-add the previous Instagram mirror when only that source failed.
+fn keep_previous_instagram(previous: Option<&LiveData>, posts: &mut Vec<LivePost>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    posts.extend(
+        previous
+            .posts
+            .iter()
+            .filter(|post| post.platform == "instagram")
+            .cloned(),
+    );
+}
+
+/// Keep the engagement numbers of a post whose insights call failed.
+fn carry_post_metrics(post: &mut LivePost, previous: &LivePost) {
+    post.views = previous.views;
+    post.reactions = previous.reactions.clone();
+    post.reach = previous.reach;
+    post.saves = previous.saves;
+    post.clicks = previous.clicks;
+    post.link_clicks = previous.link_clicks;
+    post.video_length = previous.video_length;
+    post.video_avg_watch_time = previous.video_avg_watch_time;
 }
 
 /// Meta's answer when a *user* token is used for Page content (the new Pages
@@ -583,7 +668,7 @@ async fn upgrade_legacy_token(
 /// Refreshes one workspace's Meta mirror. Never holds the store lock across
 /// network I/O: reads what it needs, fetches, then writes the result back.
 pub async fn refresh_workspace(state: &AppState, workspace_id: &str) -> Result<LiveData, String> {
-    let (oauth, token, page_id) = {
+    let (oauth, token, page_id, previous) = {
         let mut store = state.write().await;
         let Some(workspace) = store.workspace(workspace_id) else {
             return Err("workspace not found".into());
@@ -596,8 +681,9 @@ pub async fn refresh_workspace(state: &AppState, workspace_id: &str) -> Result<L
             return Err("connect Meta first".into());
         };
         let page_id = connection.external_id.clone();
+        let previous = workspace.live.clone();
         let token = store.platform_token(workspace_id, "meta");
-        (store.oauth.clone(), token, page_id)
+        (store.oauth.clone(), token, page_id, previous)
     };
     let Some(token) = token else {
         return Err("reconnect Meta to grant access — the stored token is missing".into());
@@ -607,7 +693,7 @@ pub async fn refresh_workspace(state: &AppState, workspace_id: &str) -> Result<L
     }
 
     let mut token = token;
-    let first = fetch_meta(&oauth, &token, &page_id).await;
+    let first = fetch_meta(&oauth, &token, &page_id, Some(&previous)).await;
     // A legacy user token cannot read Page content: repair the connection and
     // retry once before reporting failure.
     let fetched = match first {
@@ -622,7 +708,7 @@ pub async fn refresh_workspace(state: &AppState, workspace_id: &str) -> Result<L
                 match upgrade_legacy_token(state, workspace_id, &oauth, &token, &page_id).await {
                     Ok(page_token) => {
                         token = page_token;
-                        fetch_meta(&oauth, &token, &page_id).await
+                        fetch_meta(&oauth, &token, &page_id, Some(&previous)).await
                     }
                     Err(upgrade_error) => {
                         tracing::warn!(workspace = %workspace_id, %upgrade_error, "legacy token upgrade failed");
@@ -654,6 +740,7 @@ pub async fn refresh_workspace(state: &AppState, workspace_id: &str) -> Result<L
                 accounts = live.accounts.len(),
                 "live mirror refreshed"
             );
+            crate::realtime::bump();
             Ok(live)
         }
         Err(error) => {
@@ -765,6 +852,7 @@ mod tests {
             "id": "17841400000000001",
             "caption": "Reel time",
             "media_type": "VIDEO",
+            "media_product_type": "REELS",
             "media_url": "https://scontent.example/vid.mp4",
             "permalink": "https://www.instagram.com/reel/abc/",
             "timestamp": "2026-09-02T10:00:00+0000",
@@ -877,6 +965,7 @@ mod tests {
                 get(|| async {
                     Json(json!({ "data": [{
                         "id": "m1", "caption": "reel", "media_type": "VIDEO",
+                        "media_product_type": "REELS",
                         "media_url": "https://img.example/m1.mp4",
                         "permalink": "https://ig.example/m1",
                         "timestamp": "2026-09-03T10:00:00+0000",
@@ -941,7 +1030,7 @@ mod tests {
         let base = fake_graph().await;
         let mut oauth = OauthSettings::from_env();
         oauth.set_graph_base(&base);
-        let live = fetch_meta(&oauth, "token", "1207146735819378")
+        let live = fetch_meta(&oauth, "token", "1207146735819378", None)
             .await
             .unwrap();
 
@@ -1103,7 +1192,18 @@ mod tests {
         });
         let mut oauth = OauthSettings::from_env();
         oauth.set_graph_base(&format!("http://{addr}"));
-        let error = fetch_meta(&oauth, "bad", "999").await.unwrap_err();
+        let error = fetch_meta(&oauth, "bad", "999", None).await.unwrap_err();
         assert!(error.contains("Invalid OAuth access token"), "{error}");
+    }
+    #[test]
+    fn insight_sum_adds_daily_series_values() {
+        let body = serde_json::json!({
+            "data": [{
+                "name": "page_post_engagements",
+                "values": [{"value": 2}, {"value": 3}, {"value": 5}]
+            }]
+        });
+        assert_eq!(insight_sum(&body, "page_post_engagements"), Some(10));
+        assert_eq!(insight_sum(&body, "missing"), None);
     }
 }

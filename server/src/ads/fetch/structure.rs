@@ -9,8 +9,8 @@ use crate::oauth::OauthSettings;
 use super::super::graph::graph_get;
 
 const CAMPAIGN_FIELDS: &str = "id,name,objective,status,effective_status,buying_type,daily_budget,lifetime_budget,budget_remaining,bid_strategy,special_ad_categories,start_time,stop_time,created_time";
-const ADSET_FIELDS: &str = "id,name,status,effective_status,daily_budget,lifetime_budget,optimization_goal,billing_event,bid_amount,start_time,end_time,promoted_object,targeting";
-const AD_FIELDS: &str = "id,name,status,effective_status,creative{id,name,title,body,image_url,thumbnail_url,object_story_id,effective_object_story_id}";
+const ADSET_FIELDS: &str = "id,campaign_id,name,status,effective_status,daily_budget,lifetime_budget,optimization_goal,billing_event,bid_amount,start_time,end_time,promoted_object,targeting";
+const AD_FIELDS: &str = "id,adset_id,name,status,effective_status,creative{id,name,title,body,image_url,thumbnail_url,object_story_id,effective_object_story_id}";
 const INSIGHT_FIELDS: &str =
     "campaign_id,spend,impressions,reach,frequency,clicks,ctr,cpc,cpm,actions,purchase_roas";
 
@@ -25,7 +25,7 @@ pub(super) async fn fetch_account_ads(
     let campaigns = fetch_campaigns(oauth, token, base, act).await?;
     let adsets = fetch_adsets(oauth, token, base, act).await?;
     let ads = fetch_ads(oauth, token, base, act).await?;
-    let insights = fetch_insights(oauth, token, base, act, &campaigns).await;
+    let insights = fetch_insights(oauth, token, base, act, &campaigns).await?;
 
     Ok((campaigns, adsets, ads, insights))
 }
@@ -44,6 +44,13 @@ async fn fetch_campaigns(
         token,
     )
     .await?;
+    if body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err("campaigns response is missing its data array".into());
+    }
     Ok(rows(&body, "data")
         .iter()
         .filter_map(|raw| parse_campaign(raw, act))
@@ -64,6 +71,13 @@ async fn fetch_adsets(
         token,
     )
     .await?;
+    if body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err("ad sets response is missing its data array".into());
+    }
     Ok(rows(&body, "data")
         .iter()
         .filter_map(|raw| parse_adset(raw, str_of(raw, "campaign_id")))
@@ -84,6 +98,13 @@ async fn fetch_ads(
         token,
     )
     .await?;
+    if body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err("ads response is missing its data array".into());
+    }
     Ok(rows(&body, "data")
         .iter()
         .filter_map(|raw| parse_ad(raw, str_of(raw, "adset_id")))
@@ -98,7 +119,7 @@ async fn fetch_insights(
     base: &str,
     act: &str,
     campaigns: &[AdCampaign],
-) -> Vec<AdInsight> {
+) -> Result<Vec<AdInsight>, String> {
     let objective_of = |campaign_id: &str| -> String {
         campaigns
             .iter()
@@ -106,7 +127,7 @@ async fn fetch_insights(
             .map(|c| c.objective.clone())
             .unwrap_or_default()
     };
-    match graph_get(
+    let body = graph_get(
         base,
         oauth,
         &format!("/{act}/insights"),
@@ -119,14 +140,19 @@ async fn fetch_insights(
         token,
     )
     .await
+    .map_err(|error| {
+        tracing::warn!(account = %act, %error, "ads insights fetch failed");
+        error
+    })?;
+    if body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
     {
-        Ok(body) => rows(&body, "data")
-            .iter()
-            .map(|raw| parse_insight(raw, &objective_of(str_of(raw, "campaign_id"))))
-            .collect(),
-        Err(error) => {
-            tracing::warn!(account = %act, %error, "ads insights fetch failed");
-            Vec::new()
-        }
+        return Err("insights response is missing its data array".into());
     }
+    Ok(rows(&body, "data")
+        .iter()
+        .map(|raw| parse_insight(raw, &objective_of(str_of(raw, "campaign_id"))))
+        .collect())
 }

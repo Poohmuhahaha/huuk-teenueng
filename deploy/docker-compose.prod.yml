@@ -65,6 +65,12 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      # Teenueng SSO (Zitadel). When unset, the local login page is served
+      # instead of the SSO redirect.
+      TEENUENG_OIDC_ISSUER: ${TEENUENG_OIDC_ISSUER:-}
+      TEENUENG_OIDC_CLIENT_ID: ${TEENUENG_OIDC_CLIENT_ID:-}
+      TEENUENG_OIDC_CLIENT_SECRET: ${TEENUENG_OIDC_CLIENT_SECRET:-}
+      TEENUENG_OIDC_REDIRECT_URI: ${TEENUENG_OIDC_REDIRECT_URI:-}
       FRONTEND_URL: ${FRONTEND_URL:-}
       # Public origin (https://your-domain) used to build OAuth redirect URIs.
       # OAUTH_BASE_URL is no longer read; PUBLIC_URL replaces it.

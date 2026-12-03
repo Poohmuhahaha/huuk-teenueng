@@ -8,7 +8,26 @@ use crate::AppState;
 
 use super::super::graph::graph_post;
 use super::super::parse::str_of;
-use super::context::{manage_context, push_audit};
+use super::context::{manage_context, push_audit, ManageContext};
+
+/// Best-effort rollback for a boost that failed halfway through: deleting the
+/// campaign cascades to its ad set and ad on Meta's side.
+async fn rollback_campaign(ctx: &ManageContext, base: &str, campaign_id: &str) {
+    if campaign_id.is_empty() {
+        return;
+    }
+    if let Err(error) = graph_post(
+        base,
+        &ctx.oauth,
+        &format!("/{campaign_id}"),
+        &[("status", "DELETED".to_string())],
+        &ctx.token,
+    )
+    .await
+    {
+        tracing::warn!(%campaign_id, %error, "boost rollback could not delete the campaign");
+    }
+}
 
 /// The "boost a planned post" flow: create a paused campaign + ad set + ad
 /// that promotes `story_id` (a Page post id from the live mirror). Nothing
@@ -24,6 +43,7 @@ pub async fn create_boost(
     countries: &[String],
     page_id: &str,
     story_id: &str,
+    account_id: Option<&str>,
     actor: &str,
 ) -> Result<String, String> {
     if name.trim().is_empty() {
@@ -32,24 +52,28 @@ pub async fn create_boost(
     if daily_budget == 0 {
         return Err("dailyBudget must be greater than zero".into());
     }
+    if days == 0 {
+        return Err("days must be greater than zero".into());
+    }
     if countries.is_empty() {
         return Err("pick at least one country to target".into());
     }
+    if story_id.trim().is_empty() {
+        return Err("storyId is required (pick a Page post from the live mirror)".into());
+    }
     let objective = objective.to_uppercase();
-    if ![
-        "OUTCOME_AWARENESS",
-        "OUTCOME_TRAFFIC",
-        "OUTCOME_ENGAGEMENT",
-        "OUTCOME_LEADS",
-        "OUTCOME_SALES",
-    ]
-    .contains(&objective.as_str())
+    // LEADS/SALES need a pixel/lead form in `promoted_object`; creating only a
+    // campaign+ad set then failing the ad leaves orphaned objects behind. They
+    // are rejected until that configuration exists in the request contract.
+    if !["OUTCOME_AWARENESS", "OUTCOME_TRAFFIC", "OUTCOME_ENGAGEMENT"].contains(&objective.as_str())
     {
-        return Err("unsupported objective".into());
+        return Err(format!(
+            "objective {objective} is not supported by the boost flow yet — use an awareness, traffic or engagement campaign"
+        ));
     }
     let ctx = {
         let mut store = state.write().await;
-        manage_context(&mut store, workspace_id)?
+        manage_context(&mut store, workspace_id, account_id)?
     };
     let base = ctx.oauth.graph_base.clone();
     let act = &ctx.account_id;
@@ -88,7 +112,7 @@ pub async fn create_boost(
         "age_min": 18,
         "age_max": 65,
     });
-    let adset = graph_post(
+    let adset = match graph_post(
         &base,
         &ctx.oauth,
         &format!("/{act}/adsets"),
@@ -105,14 +129,20 @@ pub async fn create_boost(
         &ctx.token,
     )
     .await
-    .map_err(|e| format!("ad set: {e}"))?;
+    {
+        Ok(value) => value,
+        Err(error) => {
+            rollback_campaign(&ctx, &base, &campaign_id).await;
+            return Err(format!("ad set: {error}"));
+        }
+    };
     let adset_id = str_of(&adset, "id").to_string();
     if adset_id.is_empty() {
         return Err("ad set: Meta did not return an id".into());
     }
 
     // 3) Ad referencing the existing Page post (no new creative uploaded).
-    let ad = graph_post(
+    let ad = match graph_post(
         &base,
         &ctx.oauth,
         &format!("/{act}/ads"),
@@ -128,7 +158,13 @@ pub async fn create_boost(
         &ctx.token,
     )
     .await
-    .map_err(|e| format!("ad: {e}"))?;
+    {
+        Ok(value) => value,
+        Err(error) => {
+            rollback_campaign(&ctx, &base, &campaign_id).await;
+            return Err(format!("ad: {error}"));
+        }
+    };
     let ad_id = str_of(&ad, "id").to_string();
 
     let mut store = state.write().await;

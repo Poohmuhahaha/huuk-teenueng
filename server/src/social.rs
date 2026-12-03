@@ -17,6 +17,7 @@ pub const MAX_MESSAGE_CHARS: usize = 60_000;
 
 /// A successful publish, shaped for the API response the app consumes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SocialPublishResult {
     pub platform: String,
     pub external_id: String,

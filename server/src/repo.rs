@@ -17,7 +17,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use crate::store::Store;
 
 /// Bump when the projection changes in a way that requires a re-sync.
-const NORMALIZED_VERSION: i64 = 1;
+const NORMALIZED_VERSION: i64 = 2;
 
 fn s(v: &Value, key: &str) -> String {
     v.get(key)
@@ -249,8 +249,44 @@ async fn sync_in_tx(
     sync_finance(tx, snapshot, &default_workspace).await?;
     sync_content(tx, snapshot, &default_workspace).await?;
     sync_campaigns(tx, snapshot, &default_workspace).await?;
+    sync_reviews(tx, snapshot).await?;
     sync_tokens(tx, snapshot).await?;
 
+    Ok(())
+}
+
+/// Review links are projection-only rows (the full document lives in
+/// `payload`), so they must be re-projected just like every other entity or
+/// they disappear on the next normalized load.
+async fn sync_reviews(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot: &Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM review_links")
+        .execute(&mut **tx)
+        .await?;
+    for review in array(snapshot, "reviews") {
+        let id = s(review, "id");
+        if id.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO review_links
+                (id, workspace_id, content_id, token_hash, created_at, expires_at, payload)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "#,
+        )
+        .bind(&id)
+        .bind(s(review, "workspaceId"))
+        .bind(s(review, "contentId"))
+        .bind(s(review, "tokenHash"))
+        .bind(s(review, "createdAt"))
+        .bind(s(review, "expiresAt"))
+        .bind(review.clone())
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -892,6 +928,20 @@ pub async fn record_media_asset(
     Ok(())
 }
 
+/// R2 keys recorded for one workspace (used when the workspace is deleted).
+pub async fn media_keys_for_workspace(
+    pool: &PgPool,
+    workspace_id: &str,
+) -> Result<Vec<String>, String> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT r2_key FROM media_assets WHERE workspace_id = $1")
+            .bind(workspace_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("cannot list media assets: {error}"))?;
+    Ok(rows.into_iter().map(|(key,)| key).collect())
+}
+
 /// Removes the metadata row for a deleted R2 object.
 pub async fn delete_media_asset(pool: &PgPool, r2_key: &str) -> Result<(), String> {
     sqlx::query("DELETE FROM media_assets WHERE r2_key = $1")
@@ -996,6 +1046,12 @@ pub async fn load_store(pool: &PgPool) -> Result<Option<Store>, String> {
     )
     .await?;
 
+    let reviews: Vec<(Value,)> =
+        sqlx::query_as("SELECT payload FROM review_links ORDER BY created_at, id")
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("cannot load review links: {error}"))?;
+
     let metric_rows: Vec<(String, String, String, Value)> = sqlx::query_as(
         "SELECT workspace_id, post_id, platform, payload FROM metrics ORDER BY position",
     )
@@ -1035,6 +1091,7 @@ pub async fn load_store(pool: &PgPool) -> Result<Option<Store>, String> {
         "workspaces": workspaces.into_iter().map(|(value,)| value).collect::<Vec<_>>(),
         "content": content.0,
         "campaigns": campaigns.0,
+        "reviews": reviews.into_iter().map(|(value,)| value).collect::<Vec<_>>(),
         "post_workspace": posts.1,
         "idea_workspace": ideas.1,
         "hashtag_workspace": hashtags.1,

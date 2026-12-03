@@ -52,8 +52,10 @@ async fn create_link(
         body,
     )
     .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    body_json(res).await
+    let status = res.status();
+    let body = body_json(res).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
 }
 
 async fn public_get(app: axum::Router, token: &str) -> axum::response::Response {
@@ -494,6 +496,7 @@ async fn review_links_require_content_publish_permission() {
                 username: "viewer-studio.local".into(),
                 email: "viewer@studio.local".into(),
                 password_hash: hash_password("viewerpass1234"),
+                email_verified: true,
                 plan: "free".into(),
                 last_active: None,
             },

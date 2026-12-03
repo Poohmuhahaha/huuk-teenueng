@@ -35,7 +35,12 @@ async fn main() {
 
     let run_migrations_only = std::env::args().any(|arg| arg == "--run-migrations-only");
     let auto_migrate = std::env::var("AUTO_MIGRATE")
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false);
 
     // Optional PostgreSQL database connection (SOP §3.3 Hard Rule 3: migrations run only in one-off mode).
@@ -161,6 +166,14 @@ async fn main() {
     let live_task = content_planner_server::live::spawn_refresh_loop(state.clone());
     // Pulls the Meta Ads mirror on its own, slower schedule (ADS_REFRESH_MIN).
     let ads_task = content_planner_server::ads::spawn_ads_loop(state.clone());
+    // Promotes scheduled content even when no client is reading the studio.
+    let schedule_task = spawn_schedule_loop(state.clone());
+    // In-memory-only deployments have no persist loop to prune expired state.
+    let prune_task = if data_path.is_some() || db_pool.is_some() {
+        None
+    } else {
+        Some(spawn_prune_loop(state.clone()))
+    };
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(listener) => listener,
@@ -216,16 +229,26 @@ async fn main() {
         None => println!("Web      : API only (set STATIC_DIR to serve the frontend)"),
     }
 
-    if let Err(error) = axum::serve(listener, app(state.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        tracing::error!(%error, "server error");
-        std::process::exit(1);
+    // Long-lived SSE clients have no idle moment of their own. Bound the
+    // graceful drain so the final snapshot below still runs within the
+    // orchestrator's stop grace period.
+    let serve = axum::serve(listener, app(state.clone())).with_graceful_shutdown(shutdown_signal());
+    match tokio::time::timeout(Duration::from_secs(10), serve).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::error!(%error, "server error");
+        }
+        Err(_) => {
+            tracing::warn!("graceful shutdown timed out; closing connections");
+        }
     }
 
     live_task.abort();
     ads_task.abort();
+    schedule_task.abort();
+    if let Some(task) = prune_task {
+        task.abort();
+    }
     if let Some(task) = persist_task {
         task.abort();
     }
@@ -238,6 +261,12 @@ async fn main() {
             }
         };
         if let Some(pool) = db_pool {
+            // The final save must update both representations: boot prefers the
+            // normalized tables, so writing only the snapshot silently drops
+            // everything after the last five-second tick.
+            if let Err(error) = repo::sync_snapshot(&pool, &bytes).await {
+                tracing::error!(%error, "final normalized snapshot failed");
+            }
             if let Err(error) = db::save_snapshot_bytes_to_db(&pool, &bytes).await {
                 tracing::error!(%error, "final database snapshot failed");
             }
@@ -283,6 +312,40 @@ fn warn_about_risky_configuration(store: &Store) {
     }
 }
 
+/// Promotes due scheduled content every 30 s. The read handlers still perform a
+/// lazy catch-up, but this loop keeps published_at correct even when nobody
+/// has the studio open.
+fn spawn_schedule_loop(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let changed = {
+                let mut store = state.write().await;
+                content_planner_server::handlers::promote_due_scheduled(&mut store)
+            };
+            if changed {
+                content_planner_server::realtime::bump();
+            }
+        }
+    })
+}
+
+/// Prunes expired sessions/OAuth state/review links when there is no persist
+/// loop (in-memory-only deployments).
+fn spawn_prune_loop(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let mut store = state.write().await;
+            store.prune_ephemeral();
+        }
+    })
+}
+
 /// Periodically persists the store when its content changed, and prunes
 /// expired sessions / pending OAuth states / login counters.
 async fn persist_loop(state: AppState, path: Option<PathBuf>, db_pool: Option<sqlx::PgPool>) {
@@ -308,13 +371,23 @@ async fn persist_loop(state: AppState, path: Option<PathBuf>, db_pool: Option<sq
         }
         let mut ok = true;
         if let Some(pool) = &db_pool {
-            if let Err(error) = db::save_snapshot_bytes_to_db(pool, &bytes).await {
-                tracing::error!(%error, "database snapshot write failed");
-                ok = false;
-            }
-            if let Err(error) = repo::sync_snapshot(pool, &bytes).await {
-                tracing::error!(%error, "normalized database write failed");
-                ok = false;
+            // Project into the normalized tables first. The normalized copy is
+            // what boot prefers, so writing the compatibility snapshot before
+            // it would let a crash leave a newer snapshot beside an older
+            // projection (and lose the newest state on the next boot).
+            match repo::sync_snapshot(pool, &bytes).await {
+                Ok(()) => {
+                    if let Err(error) = db::save_snapshot_bytes_to_db(pool, &bytes).await {
+                        tracing::error!(%error, "database snapshot write failed");
+                        ok = false;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "normalized database write failed");
+                    // Keep the previous snapshot so both representations stay
+                    // at the last coherent point.
+                    ok = false;
+                }
             }
         }
         if let Some(target_path) = &path {

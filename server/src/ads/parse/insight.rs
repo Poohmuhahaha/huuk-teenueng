@@ -9,30 +9,58 @@ use crate::model::AdInsight;
 use super::primitives::{as_f64, as_u64, str_of};
 
 /// Result metric priority per objective: the first action present wins.
-fn result_action(objective: &str) -> (&'static str, &'static str) {
+/// Meta reports several spellings for the same conversion (e.g.
+/// `omni_purchase` vs `purchase` vs the pixel-specific action).
+fn result_actions(objective: &str) -> (&'static [&'static str], &'static str) {
     match objective {
-        "OUTCOME_LEADS" => ("lead", "Leads"),
-        "OUTCOME_SALES" => ("purchase", "Purchases"),
-        "OUTCOME_APP_PROMOTION" => ("app_install", "App installs"),
-        "OUTCOME_AWARENESS" => ("post_engagement", "Engagements"),
-        "OUTCOME_ENGAGEMENT" => ("post_engagement", "Engagements"),
-        "OUTCOME_TRAFFIC" => ("link_click", "Link clicks"),
-        _ => ("link_click", "Link clicks"),
+        "OUTCOME_LEADS" => (
+            &[
+                "lead",
+                "offsite_conversion.fb_pixel_lead",
+                "onsite_conversion.lead_grouped",
+            ],
+            "Leads",
+        ),
+        "OUTCOME_SALES" => (
+            &[
+                "omni_purchase",
+                "purchase",
+                "offsite_conversion.fb_pixel_purchase",
+                "onsite_conversion.purchase",
+            ],
+            "Purchases",
+        ),
+        "OUTCOME_APP_PROMOTION" => (&["app_install", "omni_app_install"], "App installs"),
+        "OUTCOME_AWARENESS" | "OUTCOME_ENGAGEMENT" => (
+            &["post_engagement", "page_engagement", "post_reaction"],
+            "Engagements",
+        ),
+        "OUTCOME_TRAFFIC" => (&["link_click", "landing_page_view"], "Link clicks"),
+        _ => (&["link_click", "landing_page_view"], "Link clicks"),
     }
 }
 
 pub fn parse_insight(raw: &Value, objective: &str) -> AdInsight {
     let campaign_id = str_of(raw, "campaign_id").to_string();
     let actions = raw.get("actions").and_then(Value::as_array);
-    let (key, label) = result_action(objective);
+    let (keys, label) = result_actions(objective);
     let results = actions
-        .and_then(|rows| rows.iter().find(|row| str_of(row, "action_type") == key))
-        .map(|row| as_u64(row.get("value")))
+        .and_then(|rows| {
+            keys.iter().find_map(|key| {
+                rows.iter()
+                    .find(|row| str_of(row, "action_type") == *key)
+                    .map(|row| as_u64(row.get("value")))
+            })
+        })
         .unwrap_or(0);
     let roas = raw
         .get("purchase_roas")
         .and_then(Value::as_array)
-        .and_then(|rows| rows.first())
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| str_of(row, "action_type").contains("purchase"))
+                .or_else(|| rows.first())
+        })
         .map(|row| as_f64(row.get("value")))
         .unwrap_or(0.0);
     AdInsight {
@@ -83,5 +111,18 @@ mod tests {
         );
         assert_eq!(leads.results, 7);
         assert_eq!(leads.result_label, "Leads");
+
+        let purchases = parse_insight(
+            &json!({
+                "campaign_id": "c3",
+                "actions": [
+                    { "action_type": "offsite_conversion.fb_pixel_purchase", "value": "4" },
+                    { "action_type": "omni_purchase", "value": "9" }
+                ]
+            }),
+            "OUTCOME_SALES",
+        );
+        assert_eq!(purchases.results, 9, "omni_purchase wins");
+        assert_eq!(purchases.result_label, "Purchases");
     }
 }

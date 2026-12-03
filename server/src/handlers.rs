@@ -8,7 +8,7 @@ use axum::{
     body::Body,
     extract::{Path, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     Json,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -134,7 +134,7 @@ fn cookie_token(headers: &HeaderMap) -> Option<&str> {
     cookie_value(headers, SESSION_COOKIE)
 }
 
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(header::COOKIE)?
         .to_str()
@@ -164,7 +164,17 @@ fn session_cookie(token: &str, max_age_secs: i64) -> String {
         .to_string()
 }
 
-fn cookie_secure() -> bool {
+fn has_admin_recovery_token(store: &Store, headers: &HeaderMap) -> bool {
+    let Some(expected) = store.admin_token.as_deref() else {
+        return false;
+    };
+    headers
+        .get("x-admin-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| constant_time_eq(provided, expected))
+}
+
+pub(crate) fn cookie_secure() -> bool {
     !matches!(
         std::env::var("COOKIE_SECURE")
             .map(|v| v.trim().to_ascii_lowercase())
@@ -227,6 +237,18 @@ fn account_name(store: &Store, email: &str) -> Option<String> {
     store.accounts.get(email).map(|a| a.name.clone())
 }
 
+/// Whether the caller holds a post lock. New locks carry the immutable account
+/// email; legacy locks fall back to the display name.
+fn lock_held_by(post: &Post, email: Option<&str>, display: Option<&str>) -> bool {
+    let Some(holder) = post.locked_by.as_deref() else {
+        return true;
+    };
+    if let (Some(key), Some(email)) = (post.locked_by_key.as_deref(), email) {
+        return key.eq_ignore_ascii_case(email);
+    }
+    display.is_some_and(|name| name == holder)
+}
+
 /// The wire-facing user for an account: its linked directory entry (matched by
 /// unique username), or a Viewer fallback when the entry was removed.
 fn user_view(store: &Store, email: &str) -> Option<User> {
@@ -255,6 +277,53 @@ fn user_json(store: &Store, email: &str) -> Option<serde_json::Value> {
         obj.insert("email".to_string(), serde_json::json!(account.email));
     }
     Some(value)
+}
+
+/// Whether the caller may change publish state (demo mode / operator token =
+/// allowed). Used to stop a write-only role from unpublishing live content
+/// through the generic PATCH or a revision restore.
+fn caller_can_publish(store: &Store, headers: &HeaderMap) -> bool {
+    match current_account(store, headers) {
+        Some(email) => role_has(
+            &store.setup,
+            &store.role_for_account(&email),
+            "content.publish",
+        ),
+        None => true,
+    }
+}
+
+/// Permissions of one named role.
+fn role_permissions(store: &Store, role: &str) -> Vec<String> {
+    store
+        .setup
+        .roles
+        .iter()
+        .find(|candidate| candidate.name == role)
+        .map(|candidate| candidate.permissions.clone())
+        .unwrap_or_default()
+}
+
+/// A caller must not be able to grant permissions it does not hold itself.
+/// `None` is demo mode / the operator recovery token (unrestricted).
+fn ensure_can_grant(
+    store: &Store,
+    caller: Option<&str>,
+    permissions: &[String],
+) -> Result<(), ApiError> {
+    let Some(email) = caller else {
+        return Ok(());
+    };
+    let allowed = role_permissions(store, &store.role_for_account(email));
+    if let Some(missing) = permissions
+        .iter()
+        .find(|permission| !allowed.iter().any(|p| p == *permission))
+    {
+        return Err(ApiError::forbidden(&format!(
+            "you cannot grant a permission you do not hold: {missing}"
+        )));
+    }
+    Ok(())
 }
 
 fn role_has(setup: &SetupConfig, role: &str, perm: &str) -> bool {
@@ -317,6 +386,28 @@ pub(crate) fn current_account(store: &Store, headers: &HeaderMap) -> Option<Stri
 /// Resolves the workspace a request targets: the `X-Workspace-Id` header when
 /// it names a workspace the account may use, otherwise the account's first
 /// workspace. Mutating handlers resolve the id before taking a mutable borrow.
+/// Workspace-level owner gate for actions that spend money or replace the
+/// connected provider account. Demo mode / the operator token (None) pass;
+/// legacy ownerless workspaces stay manageable by their members.
+pub(crate) fn ensure_workspace_owner(
+    store: &Store,
+    headers: &HeaderMap,
+    workspace_id: &str,
+) -> Result<(), ApiError> {
+    let Some(email) = current_account(store, headers) else {
+        return Ok(());
+    };
+    let workspace = store
+        .workspace(workspace_id)
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    if !workspace.owner.is_empty() && !workspace.owner.eq_ignore_ascii_case(&email) {
+        return Err(ApiError::forbidden(
+            "only the workspace owner can change connected accounts or ads",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn active_workspace_id(store: &Store, headers: &HeaderMap) -> Result<String, ApiError> {
     let requested = headers.get("x-workspace-id").and_then(|v| v.to_str().ok());
     let account = current_account(store, headers);
@@ -403,6 +494,15 @@ fn validate_role_set(store: &Store, roles: &[Role]) -> Result<(), ApiError> {
             )));
         }
     }
+    if store.setup.auth_required
+        && !roles
+            .iter()
+            .any(|role| role.permissions.iter().any(|p| p == "users.manage"))
+    {
+        return Err(ApiError::bad_request(
+            "at least one role must keep users.manage",
+        ));
+    }
     Ok(())
 }
 
@@ -484,6 +584,14 @@ fn validate_post(post: &Post, setup: &SetupConfig) -> Result<(), ApiError> {
     validate_len("imageUrl", &post.image_url, 2000)?;
     if let Some(date) = &post.date {
         validate_date("date", date)?;
+        if let Ok(parsed) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+            use chrono::Datelike;
+            if parsed.year() as u32 != post.year || parsed.month() != post.month {
+                return Err(ApiError::bad_request(
+                    "date must fall inside the selected month/year",
+                ));
+            }
+        }
     }
     validate_time("time", &post.time)?;
     if !post.status.trim().is_empty()
@@ -544,6 +652,18 @@ pub async fn ready(State(s): State<AppState>) -> Json<serde_json::Value> {
 /// Opening http://localhost:8787 in a browser says hello.
 pub async fn root() -> &'static str {
     "Server on"
+}
+
+/// JSON envelope for a known route called with an unsupported method.
+pub async fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(crate::error::ApiErrorResponse::new(
+            "METHOD_NOT_ALLOWED",
+            "method not allowed",
+        )),
+    )
+        .into_response()
 }
 
 // ---- API documentation (Swagger UI, assets vendored under server/swagger/) ----
@@ -617,6 +737,16 @@ pub async fn get_setup(State(s): State<AppState>, headers: HeaderMap) -> Json<Se
             setup.workspace_name = ws.name.clone();
         }
     }
+    // The staff directory (emails/usernames) is admin-only. Roles stay visible
+    // to signed-in members because the UI needs its own permission matrix.
+    let can_see_directory = store.demo_mode
+        || account.as_deref().is_some_and(|email| {
+            role_has(&store.setup, &store.role_for_account(email), "users.manage")
+        })
+        || has_admin_recovery_token(&store, &headers);
+    if !can_see_directory {
+        setup.users.clear();
+    }
     if !authorized {
         // Pre-login callers get the workspace/branding config they need to
         // render the sign-in screen — never the staff directory or role matrix.
@@ -672,10 +802,23 @@ pub async fn patch_setup(
         next.show_editable_colors = v;
     }
     if let Some(v) = patch.auth_required {
+        // In a real deployment auth enforcement is an operator decision, not a
+        // runtime toggle: turning it off would make every require_perm call
+        // return Ok(None) and expose the staff directory. Demo mode keeps the
+        // existing toggle for local workflows.
+        if v != store.setup.auth_required && !store.demo_mode {
+            return Err(ApiError::forbidden(
+                "authRequired is controlled by the deployment (AUTH_REQUIRED)",
+            ));
+        }
         next.auth_required = v;
     }
     if let Some(roles) = patch.roles {
         validate_role_set(&store, &roles)?;
+        let caller = current_account(&store, &headers);
+        for role in &roles {
+            ensure_can_grant(&store, caller.as_deref(), &role.permissions)?;
+        }
         next.roles = roles;
     }
     store.setup = next;
@@ -726,7 +869,7 @@ pub async fn add_user(
     AppJson(body): AppJson<UserBody>,
 ) -> Result<Json<SetupConfig>, ApiError> {
     let mut store = s.write().await;
-    require_perm(&mut store, &headers, "users.manage")?;
+    let caller = require_perm(&mut store, &headers, "users.manage")?;
     let name = body.name.trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad_request("name is required"));
@@ -750,6 +893,7 @@ pub async fn add_user(
     if !store.setup.roles.iter().any(|r| r.name == role) {
         return Err(ApiError::bad_request(&format!("unknown role '{role}'")));
     }
+    ensure_can_grant(&store, caller.as_deref(), &role_permissions(&store, &role))?;
     store.setup.users.push(User {
         name,
         role,
@@ -807,6 +951,11 @@ pub async fn remove_user(
                 .users
                 .iter()
                 .filter(|u| role_has(&store.setup, &u.role, "users.manage"))
+                .filter(|u| {
+                    u.username
+                        .as_deref()
+                        .is_some_and(|handle| store.email_for_username(handle).is_some())
+                })
                 .count();
             if admins <= 1 {
                 return Err(ApiError::bad_request(
@@ -825,7 +974,7 @@ pub async fn add_role(
     AppJson(body): AppJson<RoleBody>,
 ) -> Result<Json<SetupConfig>, ApiError> {
     let mut store = s.write().await;
-    require_perm(&mut store, &headers, "users.manage")?;
+    let caller = require_perm(&mut store, &headers, "users.manage")?;
     let name = body.name.trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad_request("role name is required"));
@@ -838,6 +987,7 @@ pub async fn add_role(
         permissions: body.permissions,
     };
     validate_roles(std::slice::from_ref(&role))?;
+    ensure_can_grant(&store, caller.as_deref(), &role.permissions)?;
     store.setup.roles.push(role);
     Ok(Json(store.setup.clone()))
 }
@@ -938,6 +1088,7 @@ pub async fn register(
             username: username.clone(),
             email: email.clone(),
             password_hash,
+            email_verified: false,
             plan: "free".into(),
             last_active: None,
         },
@@ -1153,6 +1304,16 @@ async fn finish_social_login(
 ) -> Result<Response, ApiError> {
     let mut store = s.write().await;
     let token = if store.accounts.contains_key(email) {
+        // A verified provider email is proof of ownership. If a local
+        // account was pre-registered with this address (no verification), drop
+        // the password the pre-registrant chose before opening the session —
+        // otherwise they keep access to the victim's new account.
+        if let Some(account) = store.accounts.get_mut(email) {
+            if !account.email_verified {
+                account.email_verified = true;
+                account.password_hash.clear();
+            }
+        }
         store.open_session(email)
     } else {
         if !allow_registration {
@@ -1174,6 +1335,7 @@ async fn finish_social_login(
                 username: username.clone(),
                 email: email.to_string(),
                 password_hash: String::new(),
+                email_verified: true,
                 plan: "free".into(),
                 last_active: None,
             },
@@ -1516,6 +1678,405 @@ pub async fn github_login_callback(
     .await
 }
 
+// ---- Teenueng Auth (OIDC) ----
+
+const OIDC_STATE_COOKIE: &str = "cp_oidc_state";
+const OIDC_ID_COOKIE: &str = "cp_oidc_id";
+/// Set when the IdP flow fails. While present, `/start` answers with a plain
+/// error page instead of redirecting again — a backend-side circuit breaker
+/// for the SPA's unconditional SSO redirect.
+const OIDC_FAILED_COOKIE: &str = "cp_oidc_failed";
+const OIDC_STATE_LABEL: &str = "teenueng-login";
+const OIDC_STATE_MAX_AGE_SECS: i64 = 10 * 60;
+const OIDC_ID_MAX_AGE_SECS: i64 = crate::store::SESSION_TTL_DAYS * 24 * 60 * 60;
+
+#[derive(Debug, Clone)]
+struct OidcSettings {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+    authorize_url: String,
+    token_url: String,
+    userinfo_url: String,
+    end_session_url: String,
+}
+
+/// Whether the Teenueng SSO client is configured. The root redirect must not
+/// run when it is not: doing so sends every anonymous browser to an error page
+/// (and, with the hash-router SPA, back into the redirect in a loop).
+pub(crate) fn teueneng_configured() -> bool {
+    oidc_settings().is_some()
+}
+
+fn oidc_settings() -> Option<OidcSettings> {
+    let issuer = std::env::var("TEENUENG_OIDC_ISSUER")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://auth.teenueng.com".to_string());
+    let client_id = std::env::var("TEENUENG_OIDC_CLIENT_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    let client_secret = std::env::var("TEENUENG_OIDC_CLIENT_SECRET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    let public_url = std::env::var("PUBLIC_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://huuk.teenueng.com".to_string());
+    let redirect_uri = std::env::var("TEENUENG_OIDC_REDIRECT_URI")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("{public_url}/api/auth/oidc/callback"));
+    Some(OidcSettings {
+        client_id,
+        client_secret,
+        redirect_uri,
+        authorize_url: format!("{issuer}/oauth/v2/authorize"),
+        token_url: format!("{issuer}/oauth/v2/token"),
+        userinfo_url: format!("{issuer}/oidc/v1/userinfo"),
+        end_session_url: format!("{issuer}/oidc/v1/end_session"),
+    })
+}
+
+fn oidc_state_cookie(state: &str, max_age_secs: i64) -> String {
+    use axum_extra::extract::cookie::{Cookie, SameSite};
+    Cookie::build((OIDC_STATE_COOKIE, state.to_string()))
+        .path("/api/auth/oidc")
+        .http_only(true)
+        .secure(cookie_secure())
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(max_age_secs))
+        .build()
+        .to_string()
+}
+
+fn oidc_failed_cookie(max_age_secs: i64) -> String {
+    use axum_extra::extract::cookie::{Cookie, SameSite};
+    Cookie::build((OIDC_FAILED_COOKIE, "1"))
+        .path("/")
+        .http_only(true)
+        .secure(cookie_secure())
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(max_age_secs))
+        .build()
+        .to_string()
+}
+
+fn oidc_failure_page(status: StatusCode, message: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Teenueng sign-in</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:10vh auto;padding:1.5rem;line-height:1.5\">\
+         <h1 style=\"font-size:1.25rem\">Teenueng sign-in failed</h1>\
+         <p>{message}</p>\
+         <p><a href=\"/?local=1\">Use local sign-in</a> · <a href=\"/api/auth/oidc/reset\">Try again</a></p>\
+         </body></html>"
+    );
+    (status, Html(html)).into_response()
+}
+
+fn oidc_id_cookie(id_token: &str, max_age_secs: i64) -> String {
+    use axum_extra::extract::cookie::{Cookie, SameSite};
+    Cookie::build((OIDC_ID_COOKIE, id_token.to_string()))
+        .path("/api/auth/oidc")
+        .http_only(true)
+        .secure(cookie_secure())
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(max_age_secs))
+        .build()
+        .to_string()
+}
+
+async fn consume_oidc_state(s: &AppState, headers: &HeaderMap, state: Option<&str>) -> bool {
+    let Some(state) = state else {
+        return false;
+    };
+    if cookie_value(headers, OIDC_STATE_COOKIE) != Some(state) {
+        return false;
+    }
+    let mut store = s.write().await;
+    store.prune_ephemeral();
+    let Some(entry) = store.oauth_states.remove(state) else {
+        return false;
+    };
+    entry.platform == OIDC_STATE_LABEL
+        && Utc::now() - entry.created <= chrono::Duration::minutes(crate::oauth::STATE_TTL_MIN)
+}
+
+fn oidc_error_redirect(frontend_url: &str, error: &str) -> Response {
+    // `local=1` tells the SSO root middleware not to bounce the browser back
+    // into `/start`, so a failed login can never become an infinite loop even
+    // before the SPA learns to render the error.
+    let mut response = Redirect::temporary(&format!(
+        "{}/?local=1&auth_error={error}",
+        frontend_url.trim_end_matches('/')
+    ))
+    .into_response();
+    for cookie in [oidc_state_cookie("", 0), oidc_failed_cookie(5 * 60)] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+/// `GET /api/auth/oidc/status` — whether the Teenueng button should show.
+pub async fn teueneng_login_status() -> Json<Value> {
+    Json(json!({ "configured": oidc_settings().is_some() }))
+}
+
+/// `GET /api/auth/oidc/reset` — clear the failure circuit breaker so the user
+/// can start a fresh SSO attempt (linked from the error page).
+pub async fn teueneng_login_reset(State(s): State<AppState>) -> Response {
+    let frontend_url = {
+        let store = s.read().await;
+        store.oauth.frontend_url.clone()
+    };
+    let target = format!("{}/", frontend_url.trim_end_matches('/'));
+    let mut response = Redirect::temporary(&target).into_response();
+    if let Ok(value) = HeaderValue::from_str(&oidc_failed_cookie(0)) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// `GET /api/auth/oidc/start` — start the Zitadel authorization-code flow.
+pub async fn teueneng_login_start(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    // Circuit breaker: after a failed flow the SPA (and a bookmark) may keep
+    // hitting `/start`. Answer once with a readable page instead of bouncing
+    // through the IdP again.
+    if cookie_value(&headers, OIDC_FAILED_COOKIE).is_some() {
+        return oidc_failure_page(
+            StatusCode::UNAUTHORIZED,
+            "The previous SSO attempt did not complete. Try again in a few minutes, or use local sign-in.",
+        );
+    }
+    let frontend_url = {
+        let store = s.read().await;
+        store.oauth.frontend_url.clone()
+    };
+    let Some(settings) = oidc_settings() else {
+        return oidc_failure_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Teenueng SSO is not configured on this deployment. Ask the operator to set TEENUENG_OIDC_* (or use local sign-in).",
+        );
+    };
+
+    let state = format!("st-{}", random_hex(16));
+    {
+        let mut store = s.write().await;
+        store.prune_ephemeral();
+        store.oauth_states.insert(
+            state.clone(),
+            crate::oauth::OAuthState::new(OIDC_STATE_LABEL, ""),
+        );
+    }
+
+    let Ok(mut url) = Url::parse(&settings.authorize_url) else {
+        return oidc_error_redirect(&frontend_url, "teueneng_failed");
+    };
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", &settings.client_id);
+        q.append_pair("redirect_uri", &settings.redirect_uri);
+        q.append_pair("response_type", "code");
+        q.append_pair("scope", "openid profile email");
+        q.append_pair("state", &state);
+    }
+    let mut response = Redirect::temporary(url.as_str()).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&oidc_state_cookie(&state, OIDC_STATE_MAX_AGE_SECS)) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+/// `GET /api/auth/oidc/callback` — exchange the Zitadel code and open a session.
+pub async fn teueneng_login_callback(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    AppQuery(q): AppQuery<OAuthCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let frontend_url = {
+        let store = s.read().await;
+        store.oauth.frontend_url.clone()
+    };
+    if !consume_oidc_state(&s, &headers, q.state.as_deref()).await {
+        return Ok(oidc_error_redirect(&frontend_url, "teueneng_failed"));
+    }
+    if q.error.is_some() {
+        return Ok(oidc_error_redirect(&frontend_url, "teueneng_failed"));
+    }
+    let Some(settings) = oidc_settings() else {
+        return Ok(oidc_error_redirect(
+            &frontend_url,
+            "teueneng_not_configured",
+        ));
+    };
+    let code = q.code.unwrap_or_default();
+    if code.trim().is_empty() {
+        return Ok(oidc_error_redirect(&frontend_url, "teueneng_failed"));
+    }
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| ApiError::internal("cannot create OIDC HTTP client"))?;
+    let token_json: Value = match http
+        .post(&settings.token_url)
+        .basic_auth(&settings.client_id, Some(&settings.client_secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", settings.redirect_uri.as_str()),
+        ])
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => res.json().await.unwrap_or(Value::Null),
+        Ok(res) => {
+            tracing::warn!(status = %res.status(), "Teenueng token exchange failed");
+            Value::Null
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Teenueng token exchange request failed");
+            Value::Null
+        }
+    };
+    let access_token = token_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if access_token.is_empty() {
+        return Ok(oidc_error_redirect(&frontend_url, "teueneng_failed"));
+    }
+    let id_token = token_json
+        .get("id_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let user_json: Value = match http
+        .get(&settings.userinfo_url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => res.json().await.unwrap_or(Value::Null),
+        Ok(res) => {
+            tracing::warn!(status = %res.status(), "Teenueng userinfo request failed");
+            Value::Null
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Teenueng userinfo request failed");
+            Value::Null
+        }
+    };
+    let email = user_json
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let verified = user_json
+        .get("email_verified")
+        .map(|value| {
+            value.as_bool().unwrap_or_else(|| {
+                value
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            })
+        })
+        .unwrap_or(false);
+    if email.is_empty() || !email.contains('@') || !verified {
+        return Ok(oidc_error_redirect(
+            &frontend_url,
+            "teueneng_email_unverified",
+        ));
+    }
+    let preferred_name = user_json
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let allow_registration = {
+        let store = s.read().await;
+        store.allow_registration
+    };
+    let mut response = finish_social_login(
+        &s,
+        &frontend_url,
+        allow_registration,
+        &email,
+        &preferred_name,
+        "Teenueng",
+    )
+    .await?;
+    for cookie in [oidc_state_cookie("", 0), oidc_failed_cookie(0)] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    if !id_token.is_empty() {
+        if let Ok(cookie) = HeaderValue::from_str(&oidc_id_cookie(&id_token, OIDC_ID_MAX_AGE_SECS))
+        {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+    }
+    Ok(response)
+}
+
+/// `GET /api/auth/oidc/logout` — clear the local session and end the Zitadel
+/// SSO session (RP-initiated logout), then return to the local fallback page.
+pub async fn teueneng_logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let frontend_url = {
+        let store = s.read().await;
+        store.oauth.frontend_url.clone()
+    };
+    let id_token = cookie_value(&headers, OIDC_ID_COOKIE).map(ToString::to_string);
+    if let Some(token) = cookie_token(&headers) {
+        s.write().await.revoke_session(token);
+    }
+
+    let settings = oidc_settings();
+    let login_url = format!("{}/", frontend_url.trim_end_matches('/'));
+    let mut response = match (id_token.as_deref(), settings.as_ref()) {
+        (Some(id_token), Some(settings)) if !id_token.is_empty() => {
+            // A malformed issuer must not panic the handler; fall back to the
+            // local page if the IdP end-session URL cannot be parsed.
+            match Url::parse(&settings.end_session_url) {
+                Ok(mut url) => {
+                    if url.path() == "/oidc/v1/end_session" {
+                        let mut q = url.query_pairs_mut();
+                        q.append_pair("id_token_hint", id_token);
+                        q.append_pair("client_id", &settings.client_id);
+                        q.append_pair("post_logout_redirect_uri", &login_url);
+                    }
+                    Redirect::temporary(url.as_str()).into_response()
+                }
+                Err(_) => Redirect::to(&login_url).into_response(),
+            }
+        }
+        _ => Redirect::to(&login_url).into_response(),
+    };
+    for cookie in [
+        session_cookie("", 0),
+        oidc_id_cookie("", 0),
+        oidc_state_cookie("", 0),
+        oidc_failed_cookie(0),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
 /// Slides the session behind `POST /api/auth/refresh`: the presented token is
 /// revoked, a fresh one is opened for the same account, and the browser gets a
 /// re-issued HttpOnly cookie. Bearer clients get the new token in the JSON
@@ -1694,6 +2255,44 @@ pub async fn delete_account(
             ));
         }
     }
+    // Workspace grants must not outlive the account: a later account that
+    // reuses the same email (registration, social login) would otherwise
+    // inherit ownership/membership. Transfer owned workspaces to another
+    // member, else the acting admin, else an unreachable tombstone that the
+    // operator token can still manage.
+    let fallback_owner = caller
+        .clone()
+        .filter(|candidate| !candidate.eq_ignore_ascii_case(&email))
+        .or_else(|| {
+            let mut admins: Vec<String> = store
+                .accounts
+                .values()
+                .filter(|candidate| !candidate.email.eq_ignore_ascii_case(&email))
+                .filter(|candidate| {
+                    role_has(
+                        &store.setup,
+                        &store.role_for_account(&candidate.email),
+                        "users.manage",
+                    )
+                })
+                .map(|candidate| candidate.email.clone())
+                .collect();
+            admins.sort();
+            admins.into_iter().next()
+        });
+    for workspace in &mut store.workspaces {
+        workspace
+            .members
+            .retain(|member| !member.eq_ignore_ascii_case(&email));
+        if workspace.owner.eq_ignore_ascii_case(&email) {
+            workspace.owner = workspace
+                .members
+                .first()
+                .cloned()
+                .or_else(|| fallback_owner.clone())
+                .unwrap_or_else(|| format!("deleted+{}@huuk.invalid", crate::store::random_hex(4)));
+        }
+    }
     store.accounts.remove(&email);
     store.sessions.retain(|_, session| session.email != email);
     store.setup.users.retain(|user| {
@@ -1707,12 +2306,17 @@ pub async fn delete_account(
         }
     });
     for post in store.posts.iter_mut() {
-        if post
+        let key_matches = post
+            .locked_by_key
+            .as_deref()
+            .is_some_and(|key| key.eq_ignore_ascii_case(&email));
+        let name_matches = post
             .locked_by
             .as_deref()
-            .is_some_and(|holder| holder.eq_ignore_ascii_case(&account.name))
-        {
+            .is_some_and(|holder| holder.eq_ignore_ascii_case(&account.name));
+        if key_matches || name_matches {
             post.locked_by = None;
+            post.locked_by_key = None;
         }
     }
     tracing::info!(email = %email, "account deleted");
@@ -1743,6 +2347,8 @@ pub async fn reset_account_password(
         if !store.accounts.contains_key(&email) {
             return Err(ApiError::not_found("account not found"));
         }
+        let target_permissions = role_permissions(&store, &store.role_for_account(&email));
+        ensure_can_grant(&store, caller.as_deref(), &target_permissions)?;
     }
 
     let password = format!("cp-{}", random_hex(6));
@@ -1899,9 +2505,14 @@ pub async fn add_post(
     let ws_id = active_workspace_id(&store, &headers)?;
     post.id = uid("p");
     post.locked_by = None;
+    post.locked_by_key = None;
     // Old clients predate the year field and send 0 — assume the workspace year.
     if post.year == 0 {
-        post.year = store.setup.year as u32;
+        post.year = post
+            .date
+            .as_deref()
+            .and_then(year_of_date)
+            .unwrap_or(store.setup.year as u32);
     }
     validate_post(&post, &store.setup)?;
     store.posts.push(post.clone());
@@ -1928,22 +2539,35 @@ pub async fn update_post(
         .iter_mut()
         .find(|p| p.id == id)
         .ok_or_else(|| ApiError::not_found("post not found"))?;
-    if let Some(holder) = &post.locked_by {
-        let actor = actor_name.as_deref().or(patch.user.as_deref());
-        if actor != Some(holder.as_str()) {
-            return Err(ApiError::conflict(&format!("post is locked by {holder}")));
-        }
+    if !lock_held_by(
+        post,
+        actor_email.as_deref(),
+        actor_name.as_deref().or(patch.user.as_deref()),
+    ) {
+        let holder = post.locked_by.as_deref().unwrap_or("another user");
+        return Err(ApiError::conflict(&format!("post is locked by {holder}")));
     }
     // Apply to a staged copy first: an invalid patch must not corrupt the row.
     let mut candidate = post.clone();
     let retargeted_date = matches!(&patch.date, Some(Some(_)));
     let explicit_year = patch.year.is_some();
+    let explicit_month = patch.month.is_some();
     patch.apply(&mut candidate);
-    // Retargeting the date without an explicit year moves the post along —
-    // keep the year in sync so the row never strands between filters.
-    if retargeted_date && !explicit_year {
-        if let Some(y) = candidate.date.as_deref().and_then(year_of_date) {
-            candidate.year = y;
+    // Retargeting the date without an explicit month/year moves the row along —
+    // keep both in sync so the row never strands between filters.
+    if retargeted_date {
+        if let Some(parsed) = candidate
+            .date
+            .as_deref()
+            .and_then(|value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+        {
+            use chrono::Datelike;
+            if !explicit_year {
+                candidate.year = parsed.year() as u32;
+            }
+            if !explicit_month {
+                candidate.month = parsed.month();
+            }
         }
     }
     validate_post(&candidate, &setup)?;
@@ -1970,13 +2594,25 @@ pub async fn delete_post(
         .iter()
         .position(|p| p.id == id)
         .ok_or_else(|| ApiError::not_found("post not found"))?;
-    if let Some(holder) = &store.posts[index].locked_by {
-        if actor_name.as_deref() != Some(holder.as_str()) {
-            return Err(ApiError::conflict(&format!("post is locked by {holder}")));
-        }
+    if !lock_held_by(
+        &store.posts[index],
+        actor_email.as_deref(),
+        actor_name.as_deref(),
+    ) {
+        let holder = store.posts[index]
+            .locked_by
+            .as_deref()
+            .unwrap_or("another user");
+        return Err(ApiError::conflict(&format!("post is locked by {holder}")));
     }
     store.posts.remove(index);
     store.post_workspace.remove(&id);
+    // Remove the post's imported metrics too; otherwise the performance views
+    // keep returning rows for an id that no longer exists.
+    store.metrics.retain(|metric| metric.post_id != id);
+    store
+        .metric_workspace
+        .retain(|key, _| !key.starts_with(&format!("{id}:")));
     tracing::info!(post = %id, "post deleted");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1994,10 +2630,12 @@ pub async fn lock_post(
         return Err(ApiError::not_found("post not found"));
     }
     // With auth on the holder is the signed-in account; in demo mode the
-    // wireframe keeps the client-supplied name.
-    let holder = match actor_email {
+    // wireframe keeps the client-supplied name. The account email is stored as
+    // the authorization key so renaming the display name cannot steal a lock.
+    let holder_key = actor_email.as_ref().map(|email| email.to_lowercase());
+    let holder = match actor_email.as_deref() {
         Some(email) => {
-            account_name(&store, &email).ok_or_else(|| ApiError::unauthorized("invalid token"))?
+            account_name(&store, email).ok_or_else(|| ApiError::unauthorized("invalid token"))?
         }
         None => body.user.trim().to_string(),
     };
@@ -2010,12 +2648,12 @@ pub async fn lock_post(
         .iter_mut()
         .find(|p| p.id == id)
         .ok_or_else(|| ApiError::not_found("post not found"))?;
-    if let Some(current) = &post.locked_by {
-        if current != &holder {
-            return Err(ApiError::conflict(&format!("post is locked by {current}")));
-        }
+    if !lock_held_by(post, holder_key.as_deref(), Some(&holder)) {
+        let current = post.locked_by.as_deref().unwrap_or("another user");
+        return Err(ApiError::conflict(&format!("post is locked by {current}")));
     }
     post.locked_by = Some(holder);
+    post.locked_by_key = holder_key;
     Ok(Json(post.clone()))
 }
 
@@ -2031,9 +2669,9 @@ pub async fn unlock_post(
     if Store::scoped_workspace(&store.post_workspace, &id) != ws_id.as_str() {
         return Err(ApiError::not_found("post not found"));
     }
-    let holder = match actor_email {
+    let holder = match actor_email.as_deref() {
         Some(email) => {
-            account_name(&store, &email).ok_or_else(|| ApiError::unauthorized("invalid token"))?
+            account_name(&store, email).ok_or_else(|| ApiError::unauthorized("invalid token"))?
         }
         None => body.user.trim().to_string(),
     };
@@ -2045,12 +2683,12 @@ pub async fn unlock_post(
         .iter_mut()
         .find(|p| p.id == id)
         .ok_or_else(|| ApiError::not_found("post not found"))?;
-    if let Some(current) = &post.locked_by {
-        if current != &holder {
-            return Err(ApiError::conflict(&format!("post is locked by {current}")));
-        }
+    if !lock_held_by(post, actor_email.as_deref(), Some(&holder)) {
+        let current = post.locked_by.as_deref().unwrap_or("another user");
+        return Err(ApiError::conflict(&format!("post is locked by {current}")));
     }
     post.locked_by = None;
+    post.locked_by_key = None;
     Ok(Json(post.clone()))
 }
 
@@ -2139,6 +2777,11 @@ pub async fn promote_idea(
         .find(|i| i.id == id)
         .cloned()
         .ok_or_else(|| ApiError::not_found("idea not found"))?;
+    if idea.done {
+        return Err(ApiError::conflict(
+            "this idea has already been promoted or completed",
+        ));
+    }
     let pillar = store
         .setup
         .pillars
@@ -2173,6 +2816,7 @@ pub async fn promote_idea(
         done: false,
         platforms: Vec::new(),
         locked_by: None,
+        locked_by_key: None,
     };
     validate_post(&post, &store.setup)?;
     if let Some(i) = store.ideas.iter_mut().find(|i| i.id == id) {
@@ -2184,6 +2828,77 @@ pub async fn promote_idea(
 }
 
 // ---- hashtag groups ----
+
+const MAX_TAG_GROUPS: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagGroupBody {
+    pub title: String,
+}
+
+/// `POST /api/tags` — creates a hashtag group for the active workspace.
+pub async fn create_tag_group(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    AppJson(body): AppJson<TagGroupBody>,
+) -> Result<Json<HashtagGroup>, ApiError> {
+    let mut store = s.write().await;
+    require_perm(&mut store, &headers, "hashtags.write")?;
+    let ws_id = active_workspace_id(&store, &headers)?;
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("title is required"));
+    }
+    validate_len("title", &title, MAX_TEXT)?;
+    let count = store
+        .hashtags
+        .iter()
+        .filter(|group| Store::scoped_workspace(&store.hashtag_workspace, &group.id) == ws_id)
+        .count();
+    if count >= MAX_TAG_GROUPS {
+        return Err(ApiError::bad_request(&format!(
+            "at most {MAX_TAG_GROUPS} hashtag groups are allowed per workspace"
+        )));
+    }
+    if store.hashtags.iter().any(|group| {
+        Store::scoped_workspace(&store.hashtag_workspace, &group.id) == ws_id
+            && group.title.eq_ignore_ascii_case(&title)
+    }) {
+        return Err(ApiError::conflict(
+            "a hashtag group with that title already exists",
+        ));
+    }
+    let group = HashtagGroup {
+        id: uid("g"),
+        title,
+        tags: Vec::new(),
+    };
+    store.hashtags.push(group.clone());
+    store.hashtag_workspace.insert(group.id.clone(), ws_id);
+    Ok(Json(group))
+}
+
+/// `DELETE /api/tags/{id}` — removes a group (and its tags) from the workspace.
+pub async fn delete_tag_group(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = s.write().await;
+    require_perm(&mut store, &headers, "hashtags.write")?;
+    let ws_id = active_workspace_id(&store, &headers)?;
+    if Store::scoped_workspace(&store.hashtag_workspace, &id) != ws_id {
+        return Err(ApiError::not_found("hashtag group not found"));
+    }
+    let before = store.hashtags.len();
+    store.hashtags.retain(|group| group.id != id);
+    if store.hashtags.len() == before {
+        return Err(ApiError::not_found("hashtag group not found"));
+    }
+    store.hashtag_workspace.remove(&id);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
 
 pub async fn list_tags(
     State(s): State<AppState>,
@@ -2684,12 +3399,9 @@ pub async fn upload_brand_image(
     let slug = image_slug(stem);
     let file;
     if let Some(r2) = r2 {
-        let mut candidate = format!("{slug}.{ext}");
-        let mut n = 2;
-        while r2.head(&crate::storage::image_key(&candidate)).await? {
-            candidate = format!("{slug}-{n}.{ext}");
-            n += 1;
-        }
+        // No atomic "create if absent" in S3: a random suffix avoids two
+        // concurrent uploads choosing the same key and overwriting each other.
+        let candidate = format!("{slug}-{}.{ext}", crate::store::random_hex(3));
         let key = crate::storage::image_key(&candidate);
         r2.put(&key, bytes.clone(), mime).await?;
         if let Some(db) = db {
@@ -2732,6 +3444,28 @@ pub async fn delete_brand_image(
     let (r2, dir, db) = {
         let mut store = s.write().await;
         require_perm(&mut store, &headers, "brand.write")?;
+        let workspace_id = active_workspace_id(&store, &headers)?;
+        // Uploaded assets are stored in one global namespace. Do not let one
+        // tenant delete an image another tenant's brand still references.
+        let is_deployment_owner = match current_account(&store, &headers) {
+            Some(email) => role_has(&store.setup, &store.role_for_account(&email), "setup.write"),
+            None => true,
+        };
+        let suffix = format!("/api/brand/images/{name}");
+        let used_by_other_workspace = store.workspaces.iter().any(|workspace| {
+            workspace.id != workspace_id
+                && workspace
+                    .brand
+                    .logos
+                    .iter()
+                    .chain(workspace.brand.moodboard.iter())
+                    .any(|url| url.ends_with(&suffix))
+        });
+        if !is_deployment_owner && used_by_other_workspace {
+            return Err(ApiError::forbidden(
+                "this image is used by another workspace's brand",
+            ));
+        }
         (store.r2.clone(), store.images_dir.clone(), store.db.clone())
     };
     if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -2763,6 +3497,19 @@ pub async fn delete_brand_image(
         tokio::fs::remove_file(&path)
             .await
             .map_err(|_| ApiError::internal("cannot delete image"))?;
+    }
+    // The object is gone; drop references so brands do not render a broken
+    // image after the deletion.
+    let suffix = format!("/api/brand/images/{name}");
+    {
+        let mut store = s.write().await;
+        for workspace in &mut store.workspaces {
+            workspace.brand.logos.retain(|url| !url.ends_with(&suffix));
+            workspace
+                .brand
+                .moodboard
+                .retain(|url| !url.ends_with(&suffix));
+        }
     }
     tracing::info!(image = %name, "brand image deleted");
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -2812,10 +3559,13 @@ pub async fn save_brand(
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "brand.write")?;
     let ws_id = active_workspace_id(&store, &headers)?;
-    let b = &mut store
-        .workspace_mut(&ws_id)
+    // Apply the patch to a copy and commit only after every field validates;
+    // a 400 must never leave half the brand changed.
+    let mut b = store
+        .workspace(&ws_id)
         .ok_or_else(|| ApiError::not_found("workspace not found"))?
-        .brand;
+        .brand
+        .clone();
     if let Some(v) = patch.channel {
         validate_len("channel", &v, MAX_TEXT)?;
         b.channel = v;
@@ -2895,7 +3645,10 @@ pub async fn save_brand(
         }
         b.shadow = v;
     }
-    Ok(Json(b.clone()))
+    if let Some(workspace) = store.workspace_mut(&ws_id) {
+        workspace.brand = b.clone();
+    }
+    Ok(Json(b))
 }
 
 // ---- marketing campaigns ----
@@ -2934,12 +3687,14 @@ fn apply_campaign_patch(target: &mut Campaign, patch: CampaignPatch) {
         target.status = v.trim().to_lowercase();
     }
     if let Some(v) = patch.start_date {
-        let t = v.trim().to_string();
-        target.start_date = if t.is_empty() { None } else { Some(t) };
+        target.start_date = v
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
     }
     if let Some(v) = patch.end_date {
-        let t = v.trim().to_string();
-        target.end_date = if t.is_empty() { None } else { Some(t) };
+        target.end_date = v
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
     }
     if let Some(v) = patch.platforms {
         target.platforms = dedupe(v);
@@ -3216,7 +3971,8 @@ fn font_slug(stem: &str) -> String {
     if slug.is_empty() {
         "font".to_string()
     } else {
-        slug
+        // Keep file names inside filesystem/object-store limits.
+        slug.chars().take(60).collect()
     }
 }
 
@@ -3236,6 +3992,10 @@ fn manifest_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("fonts.json")
 }
 
+/// Serializes local manifest read-modify-write operations so two uploads or
+/// deletes cannot lose each other's entries.
+static LOCAL_FONT_MANIFEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load_manifest(dir: &std::path::Path) -> Vec<FontMeta> {
     std::fs::read(manifest_path(dir))
         .ok()
@@ -3246,8 +4006,15 @@ fn load_manifest(dir: &std::path::Path) -> Vec<FontMeta> {
 fn save_manifest(dir: &std::path::Path, entries: &[FontMeta]) -> Result<(), ApiError> {
     let bytes = serde_json::to_vec_pretty(entries)
         .map_err(|_| ApiError::internal("cannot serialize font manifest"))?;
-    std::fs::write(manifest_path(dir), bytes)
-        .map_err(|_| ApiError::internal("cannot store font manifest"))
+    // Write-then-rename so a crash mid-write cannot truncate fonts.json. The
+    // temp name is unique so concurrent uploads do not delete each other's file.
+    let path = manifest_path(dir);
+    let temp = path.with_extension(format!("json.{}.tmp", crate::store::random_hex(4)));
+    std::fs::write(&temp, bytes).map_err(|_| ApiError::internal("cannot store font manifest"))?;
+    std::fs::rename(&temp, &path).map_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+        ApiError::internal("cannot store font manifest")
+    })
 }
 
 fn read_font_assets(dir: &std::path::Path) -> Vec<FontAsset> {
@@ -3434,6 +4201,9 @@ pub async fn upload_font(
 
     let dir = dir.expect("checked above");
     let assets = tokio::task::spawn_blocking(move || -> Result<Vec<FontAsset>, ApiError> {
+        let _guard = LOCAL_FONT_MANIFEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::fs::create_dir_all(&dir)
             .map_err(|_| ApiError::internal("cannot create font storage"))?;
         let file = create_new_brand_font_file(&dir, &font_slug(&stem), &ext, &bytes)?;
@@ -3462,6 +4232,17 @@ pub async fn delete_font(
     let (r2, dir, db) = {
         let mut store = s.write().await;
         require_perm(&mut store, &headers, "brand.write")?;
+        // Fonts are deployment-wide (the public theme loads every family), so
+        // deleting one is a deployment-owner action, not a per-workspace one.
+        let is_deployment_owner = match current_account(&store, &headers) {
+            Some(email) => role_has(&store.setup, &store.role_for_account(&email), "setup.write"),
+            None => true,
+        };
+        if !is_deployment_owner {
+            return Err(ApiError::forbidden(
+                "only the deployment owner can delete shared brand fonts",
+            ));
+        }
         (store.r2.clone(), store.fonts_dir.clone(), store.db.clone())
     };
     if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -3491,6 +4272,9 @@ pub async fn delete_font(
 
     let dir = dir.ok_or_else(|| ApiError::not_found("font not found"))?;
     let assets = tokio::task::spawn_blocking(move || -> Result<Vec<FontAsset>, ApiError> {
+        let _guard = LOCAL_FONT_MANIFEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = dir.join(&name);
         let bytes = std::fs::read(&path).map_err(|_| ApiError::not_found("font not found"))?;
         if font_kind(&name, &bytes).is_none() {
@@ -3648,6 +4432,7 @@ pub async fn connect_platform(
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "platforms.manage")?;
     let ws_id = active_workspace_id(&store, &headers)?;
+    ensure_workspace_owner(&store, &headers, &ws_id)?;
     let provider =
         crate::oauth::provider(&id).ok_or_else(|| ApiError::not_found("platform not found"))?;
     if store.oauth.configured(provider) {
@@ -3660,16 +4445,24 @@ pub async fn connect_platform(
             "platform OAuth is not configured — set the provider credentials or run in demo mode",
         ));
     }
+    // Validate before mutating: a rejected handle must not leave the platform
+    // marked "connected" without a token.
+    let handle = match body.handle {
+        Some(raw) => {
+            let handle = raw.trim().to_string();
+            validate_len("handle", &handle, 200)?;
+            if !handle.is_empty() && !valid_profile_handle(&id, &handle) {
+                return Err(ApiError::bad_request(
+                    "enter a profile URL or @handle (not the platform home page)",
+                ));
+            }
+            Some(handle)
+        }
+        None => None,
+    };
     let mut conn = crate::oauth::mark_connected(&mut store, &ws_id, &id)
         .ok_or_else(|| ApiError::not_found("platform not found"))?;
-    if let Some(raw) = body.handle {
-        let handle = raw.trim().to_string();
-        validate_len("handle", &handle, 200)?;
-        if !handle.is_empty() && !valid_profile_handle(&id, &handle) {
-            return Err(ApiError::bad_request(
-                "enter a profile URL or @handle (not the platform home page)",
-            ));
-        }
+    if let Some(handle) = handle {
         if let Some(c) = store
             .workspace_mut(&ws_id)
             .and_then(|w| w.connections.iter_mut().find(|c| c.id == id))
@@ -3689,10 +4482,18 @@ pub async fn disconnect_platform(
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "platforms.manage")?;
     let ws_id = active_workspace_id(&store, &headers)?;
+    ensure_workspace_owner(&store, &headers, &ws_id)?;
     let connection = {
-        let c = store
+        let workspace = store
             .workspace_mut(&ws_id)
-            .and_then(|w| w.connections.iter_mut().find(|c| c.id == id))
+            .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+        // Write access must not survive a disconnect/reconnect: the next
+        // account needs its own explicit opt-in.
+        workspace.ads_manage = false;
+        let c = workspace
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
             .ok_or_else(|| ApiError::not_found("platform not found"))?;
         c.status = "disconnected".into();
         c.token_type = "—".into();
@@ -3701,6 +4502,14 @@ pub async fn disconnect_platform(
         c.clone()
     };
     store.clear_platform_token(&ws_id, &id);
+    // A pending flow for the disconnected platform must not reattach the
+    // account after the user asked to disconnect.
+    store
+        .oauth_states
+        .retain(|_, state| !(state.workspace_id == ws_id && state.platform == id));
+    store
+        .oauth_picks
+        .retain(|_, pick| !(pick.workspace_id == ws_id && pick.platform == id));
     Ok(Json(connection))
 }
 
@@ -3716,6 +4525,7 @@ pub async fn sync_platform(
         let mut store = s.write().await;
         require_perm(&mut store, &headers, "platforms.manage")?;
         let ws_id = active_workspace_id(&store, &headers)?;
+        ensure_workspace_owner(&store, &headers, &ws_id)?;
         let status = store
             .workspace(&ws_id)
             .and_then(|w| w.connections.iter().find(|c| c.id == id))
@@ -3726,21 +4536,16 @@ pub async fn sync_platform(
         }
         ws_id
     };
-    if id == "meta" {
-        // Network I/O happens without the store lock (see `live`).
-        crate::live::refresh_workspace(&s, &ws_id)
-            .await
-            .map_err(|error| ApiError::bad_request(&error))?;
-    } else {
-        let mut store = s.write().await;
-        if let Some(c) = store
-            .workspace_mut(&ws_id)
-            .and_then(|w| w.connections.iter_mut().find(|c| c.id == id))
-        {
-            c.last_sync = Some(stamp());
-            c.media_count = c.media_count.saturating_add(3);
-        }
+    if id != "meta" {
+        // Do not report a fake successful sync (and invented media counts).
+        return Err(ApiError::not_implemented(
+            "live sync is not implemented for this provider yet",
+        ));
     }
+    // Network I/O happens without the store lock (see `live`).
+    crate::live::refresh_workspace(&s, &ws_id)
+        .await
+        .map_err(|error| ApiError::bad_request(&error))?;
     let store = s.read().await;
     let connection = store
         .workspace(&ws_id)
@@ -3834,6 +4639,7 @@ pub async fn set_ads_manage(
     let mut store = s.write().await;
     require_perm(&mut store, &headers, "platforms.manage")?;
     let ws_id = active_workspace_id(&store, &headers)?;
+    ensure_workspace_owner(&store, &headers, &ws_id)?;
     let workspace = store
         .workspace_mut(&ws_id)
         .ok_or_else(|| ApiError::not_found("workspace not found"))?;
@@ -3859,6 +4665,7 @@ pub async fn set_ad_campaign_status(
         let mut store = s.write().await;
         let actor = require_perm(&mut store, &headers, "platforms.manage")?;
         let ws_id = active_workspace_id(&store, &headers)?;
+        ensure_workspace_owner(&store, &headers, &ws_id)?;
         (ws_id, actor.unwrap_or_else(|| "operator".into()))
     };
     crate::ads::set_campaign_status(&s, &ws_id, &id, &body.status, &actor)
@@ -3886,6 +4693,7 @@ pub async fn set_ad_campaign_budget(
         let mut store = s.write().await;
         let actor = require_perm(&mut store, &headers, "platforms.manage")?;
         let ws_id = active_workspace_id(&store, &headers)?;
+        ensure_workspace_owner(&store, &headers, &ws_id)?;
         (ws_id, actor.unwrap_or_else(|| "operator".into()))
     };
     crate::ads::set_campaign_budget(
@@ -3911,6 +4719,7 @@ pub async fn duplicate_ad_campaign(
         let mut store = s.write().await;
         let actor = require_perm(&mut store, &headers, "platforms.manage")?;
         let ws_id = active_workspace_id(&store, &headers)?;
+        ensure_workspace_owner(&store, &headers, &ws_id)?;
         (ws_id, actor.unwrap_or_else(|| "operator".into()))
     };
     let new_id = crate::ads::duplicate_campaign(&s, &ws_id, &id, &actor)
@@ -3930,6 +4739,10 @@ pub struct BoostBody {
     pub countries: Vec<String>,
     /// Page post id from the live mirror.
     pub story_id: String,
+    /// Ad account (`act_...`) selected in the UI. Omitted = first mirrored
+    /// account (legacy clients).
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 /// `POST /api/ads/boost` — create a paused campaign that promotes an existing
@@ -3943,6 +4756,7 @@ pub async fn create_ad_boost(
         let mut store = s.write().await;
         let actor = require_perm(&mut store, &headers, "platforms.manage")?;
         let ws_id = active_workspace_id(&store, &headers)?;
+        ensure_workspace_owner(&store, &headers, &ws_id)?;
         let page_id = store
             .workspace(&ws_id)
             .and_then(|w| w.connections.iter().find(|c| c.id == "meta"))
@@ -3963,6 +4777,7 @@ pub async fn create_ad_boost(
         &body.countries,
         &page_id,
         &body.story_id,
+        body.account_id.as_deref(),
         &actor,
     )
     .await
@@ -4003,6 +4818,18 @@ fn slugify(input: &str) -> String {
     }
 }
 
+/// Slug for a new item. Non-ASCII titles collapse to "content", so append the
+/// item id to keep Thai/Chinese titles from all sharing one meaningless URL.
+fn default_content_slug(title: &str, id: &str) -> String {
+    let base = slugify(title);
+    if base == "content" {
+        let suffix = id.rsplit('-').next().unwrap_or("item");
+        format!("content-{suffix}")
+    } else {
+        base
+    }
+}
+
 fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 120
@@ -4032,9 +4859,12 @@ fn unique_slug(existing: &[Content], base: &str, exclude_id: Option<&str>) -> St
     format!("{base}-{}", crate::store::random_hex(4))
 }
 
-/// Flips scheduled items whose time has arrived to published (lazy scheduler).
-fn promote_due_scheduled(store: &mut Store) {
+/// Flips scheduled items whose time has arrived to published. Called by the
+/// background scheduler loop and by the content read paths (lazy catch-up).
+/// Returns whether anything changed so callers can bump the realtime revision.
+pub fn promote_due_scheduled(store: &mut Store) -> bool {
     let now = Utc::now();
+    let mut changed = false;
     for c in store.content.iter_mut() {
         if c.status != "scheduled" {
             continue;
@@ -4052,8 +4882,10 @@ fn promote_due_scheduled(store: &mut Store) {
             c.scheduled_for = None;
             c.updated_at = stamp;
             c.version += 1;
+            changed = true;
         }
     }
+    changed
 }
 
 fn validate_content(content: &Content) -> Result<(), ApiError> {
@@ -4118,6 +4950,9 @@ fn push_revision(content: &mut Content, author: &str, note: &str) {
         seo_description: content.seo_description.clone(),
         tags: content.tags.clone(),
         status: content.status.clone(),
+        slug: Some(content.slug.clone()),
+        kind: Some(content.kind.clone()),
+        hero_image_url: Some(content.hero_image_url.clone()),
     });
     if content.revisions.len() > MAX_CONTENT_REVISIONS {
         let excess = content.revisions.len() - MAX_CONTENT_REVISIONS;
@@ -4170,7 +5005,9 @@ pub async fn list_content(
 ) -> Result<Json<Vec<ContentSummary>>, ApiError> {
     let mut store = s.write().await;
     let ws_id = active_workspace_id(&store, &headers)?;
-    promote_due_scheduled(&mut store);
+    if promote_due_scheduled(&mut store) {
+        crate::realtime::bump();
+    }
     let needle = q.q.unwrap_or_default().trim().to_lowercase();
     let mut rows: Vec<ContentSummary> = store
         .content
@@ -4199,7 +5036,9 @@ pub async fn get_content(
     if Store::scoped_workspace(&store.content_workspace, &id) != ws_id.as_str() {
         return Err(ApiError::not_found("content not found"));
     }
-    promote_due_scheduled(&mut store);
+    if promote_due_scheduled(&mut store) {
+        crate::realtime::bump();
+    }
     store
         .content
         .iter()
@@ -4232,7 +5071,7 @@ pub async fn create_content(
         content.status = "draft".into();
     }
     if content.slug.trim().is_empty() {
-        content.slug = slugify(&content.title);
+        content.slug = default_content_slug(&content.title, &content.id);
     }
     content.slug = unique_slug(&store.content, &content.slug, None);
     validate_content(&content)?;
@@ -4259,11 +5098,35 @@ pub async fn update_content(
         .position(|c| c.id == id)
         .ok_or_else(|| ApiError::not_found("content not found"))?;
     check_content_version(&store.content[index], patch.version)?;
+    // Editing the body of a live item is a publish-level operation. Without
+    // this a write-only role could silently change a published article.
+    if matches!(
+        store.content[index].status.as_str(),
+        "published" | "scheduled"
+    ) && !caller_can_publish(&store, &headers)
+    {
+        return Err(ApiError::forbidden(
+            "editing published or scheduled content requires content.publish",
+        ));
+    }
     let note = patch.note.clone().unwrap_or_else(|| "Edit".into());
     if let Some(status) = patch.status.as_deref() {
         if !matches!(status, "draft" | "review" | "archived") {
             return Err(ApiError::bad_request(
                 "status can only be set to draft, review or archived here",
+            ));
+        }
+        // Taking published/scheduled content offline is a publish action, not
+        // a plain edit. Without this, a role with only `content.write` could
+        // hide live content through the generic PATCH.
+        if matches!(
+            store.content[index].status.as_str(),
+            "published" | "scheduled"
+        ) && status != store.content[index].status
+            && !caller_can_publish(&store, &headers)
+        {
+            return Err(ApiError::forbidden(
+                "changing a published or scheduled item requires content.publish",
             ));
         }
     }
@@ -4339,6 +5202,9 @@ pub async fn unpublish_content(
     let content = &mut store.content[index];
     content.status = "draft".into();
     content.scheduled_for = None;
+    // A draft has no publication timestamp; leaving it set made summaries
+    // report a published draft after unpublishing.
+    content.published_at = None;
     content.updated_at = stamp;
     content.version += 1;
     Ok(Json(content_view(content.clone())))
@@ -4372,6 +5238,7 @@ pub async fn schedule_content(
     let stamp = now_iso();
     let content = &mut store.content[index];
     content.status = "scheduled".into();
+    content.published_at = None;
     content.scheduled_for = Some(when.to_rfc3339_opts(SecondsFormat::Secs, true));
     content.updated_at = stamp;
     content.version += 1;
@@ -4395,6 +5262,12 @@ pub async fn delete_content(
         return Err(ApiError::not_found("content not found"));
     }
     store.content_workspace.remove(&id);
+    // Campaign deliverables must not keep pointing at a deleted item: the
+    // campaign PATCH validator rejects unknown ids, which would make the
+    // campaign permanently uneditable.
+    for campaign in &mut store.campaigns {
+        campaign.content_ids.retain(|content_id| content_id != &id);
+    }
     // Public review links must not outlive their content. The public endpoint
     // already returns 404, but deleting the rows avoids orphaned PII/comments.
     store.reviews.retain(|review| review.content_id != id);
@@ -4422,7 +5295,11 @@ pub async fn duplicate_content(
     let mut copy = original;
     copy.id = uid("c");
     copy.title = format!("{} (copy)", copy.title);
-    copy.slug = unique_slug(&store.content, &slugify(&copy.title), None);
+    copy.slug = unique_slug(
+        &store.content,
+        &default_content_slug(&copy.title, &copy.id),
+        None,
+    );
     copy.status = "draft".into();
     copy.published_at = None;
     copy.scheduled_for = None;
@@ -4498,6 +5375,15 @@ pub async fn restore_content_revision(
         .position(|c| c.id == id)
         .ok_or_else(|| ApiError::not_found("content not found"))?;
     check_content_version(&store.content[index], Some(body.version))?;
+    if matches!(
+        store.content[index].status.as_str(),
+        "published" | "scheduled"
+    ) && !caller_can_publish(&store, &headers)
+    {
+        return Err(ApiError::forbidden(
+            "restoring a published or scheduled item requires content.publish",
+        ));
+    }
     let revision = store.content[index]
         .revisions
         .iter()
@@ -4505,29 +5391,42 @@ pub async fn restore_content_revision(
         .cloned()
         .ok_or_else(|| ApiError::not_found("revision not found"))?;
 
+    // Stage the restored state and validate it before committing, so a bad
+    // historical slug/kind cannot leave a half-restored item or a new revision.
+    let mut candidate = store.content[index].clone();
     push_revision(
-        &mut store.content[index],
+        &mut candidate,
         &author,
         &format!("Restored revision {}", revision.revision),
     );
-    let stamp = now_iso();
-    let content = &mut store.content[index];
-    content.title = revision.title;
-    content.body = revision.body;
-    content.excerpt = revision.excerpt;
-    content.seo_title = revision.seo_title;
-    content.seo_description = revision.seo_description;
-    content.tags = revision.tags;
+    candidate.title = revision.title;
+    candidate.body = revision.body;
+    candidate.excerpt = revision.excerpt;
+    candidate.seo_title = revision.seo_title;
+    candidate.seo_description = revision.seo_description;
+    candidate.tags = revision.tags;
+    if let Some(slug) = revision.slug.filter(|slug| !slug.trim().is_empty()) {
+        candidate.slug = unique_slug(&store.content, &slug, Some(&id));
+    }
+    if let Some(kind) = revision.kind {
+        candidate.kind = kind;
+    }
+    if let Some(hero) = revision.hero_image_url {
+        candidate.hero_image_url = hero;
+    }
     // Never silently republish restored text.
-    content.status = if matches!(revision.status.as_str(), "draft" | "review") {
+    candidate.status = if matches!(revision.status.as_str(), "draft" | "review") {
         revision.status
     } else {
         "draft".into()
     };
-    content.scheduled_for = None;
-    content.updated_at = stamp;
-    content.version += 1;
-    Ok(Json(content_view(content.clone())))
+    candidate.published_at = None;
+    candidate.scheduled_for = None;
+    candidate.updated_at = now_iso();
+    candidate.version = store.content[index].version + 1;
+    validate_content(&candidate)?;
+    store.content[index] = candidate.clone();
+    Ok(Json(content_view(candidate)))
 }
 
 // ---- social publishing (Meta Facebook Page MVP) ----
@@ -4553,19 +5452,22 @@ pub async fn publish_content_social(
 ) -> Result<Json<Value>, ApiError> {
     let mut store = s.write().await;
     let account = require_perm(&mut store, &headers, "content.publish")?;
+    let ws_id = active_workspace_id(&store, &headers)?;
+    // Gate on the workspace owner's plan; a member's personal plan must not
+    // change another workspace's capabilities (and vice versa).
     if let Some(email) = account.as_deref() {
-        let plan = store
+        let caller_plan = store
             .accounts
             .get(email)
             .map(|account| account.plan.as_str())
             .unwrap_or("free");
-        if !crate::billing::allows_social_publish(plan) {
+        let plan = store.workspace_owner_plan(&ws_id, caller_plan);
+        if !crate::billing::allows_social_publish(&plan) {
             return Err(ApiError::forbidden(
                 "social publishing is not included in this plan",
             ));
         }
     }
-    let ws_id = active_workspace_id(&store, &headers)?;
     if Store::scoped_workspace(&store.content_workspace, &id) != ws_id.as_str() {
         return Err(ApiError::not_found("content not found"));
     }
@@ -4637,7 +5539,9 @@ pub async fn publish_content_social(
 // already unique across the store.
 pub async fn list_public_content(State(s): State<AppState>) -> Json<Vec<ContentSummary>> {
     let mut store = s.write().await;
-    promote_due_scheduled(&mut store);
+    if promote_due_scheduled(&mut store) {
+        crate::realtime::bump();
+    }
     let mut rows: Vec<ContentSummary> = store
         .content
         .iter()
@@ -4656,7 +5560,9 @@ pub async fn get_public_content(
     Path(slug): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let mut store = s.write().await;
-    promote_due_scheduled(&mut store);
+    if promote_due_scheduled(&mut store) {
+        crate::realtime::bump();
+    }
     let content = store
         .content
         .iter()
@@ -4701,62 +5607,42 @@ pub async fn create_account(
     } else {
         body.role.trim().to_string()
     };
-    let generated = body.password.is_empty();
+    let password_input = body.password.clone().unwrap_or_default();
+    let generated = password_input.is_empty();
     let password = if generated {
         format!("cp-{}", crate::store::random_hex(6))
     } else {
-        validate_password("password", &body.password)?;
-        body.password.clone()
+        validate_password("password", &password_input)?;
+        password_input
     };
 
     let username;
     {
         let mut store = s.write().await;
-        require_perm(&mut store, &headers, "users.manage")?;
+        let caller = require_perm(&mut store, &headers, "users.manage")?;
         if store.accounts.len() >= MAX_ACCOUNTS {
             return Err(ApiError::forbidden("account limit reached (max 20)"));
         }
         if !store.setup.roles.iter().any(|r| r.name == role) {
             return Err(ApiError::bad_request(&format!("unknown role '{role}'")));
         }
+        ensure_can_grant(&store, caller.as_deref(), &role_permissions(&store, &role))?;
         if store.accounts.contains_key(&email) {
             return Err(ApiError::conflict("email already registered"));
         }
-        username = if body.username.trim().is_empty() {
+        let requested_username = body.username.as_deref().unwrap_or_default();
+        username = if requested_username.trim().is_empty() {
             // Older admin clients did not send a username; derive one from the
             // email instead of rejecting the request.
             store.unique_username(&email, Some(&email))
         } else {
-            normalize_username(&body.username).map_err(|msg| ApiError::bad_request(&msg))?
+            normalize_username(requested_username).map_err(|msg| ApiError::bad_request(&msg))?
         };
         if store.email_for_username(&username).is_some() {
             return Err(ApiError::conflict("username already taken"));
         }
-        // Display names may repeat; username is the unique directory key.
-        if let Some(user) = store
-            .setup
-            .users
-            .iter_mut()
-            .find(|u| u.username.as_deref() == Some(username.as_str()))
-        {
-            user.name = name.clone();
-            user.role = role.clone();
-        } else if let Some(user) = store
-            .setup
-            .users
-            .iter_mut()
-            .find(|u| u.username.is_none() && u.name.eq_ignore_ascii_case(&name))
-        {
-            user.name = name.clone();
-            user.role = role.clone();
-            user.username = Some(username.clone());
-        } else {
-            store.setup.users.push(User {
-                name: name.clone(),
-                role: role.clone(),
-                username: Some(username.clone()),
-            });
-        }
+        // Directory rows are only mutated in the final critical section below,
+        // once the password hash exists and every check can no longer fail.
     }
 
     let password_for_hash = password.clone();
@@ -4774,6 +5660,33 @@ pub async fn create_account(
     if store.email_for_username(&username).is_some() {
         return Err(ApiError::conflict("username already taken"));
     }
+    // Display names may repeat; username is the unique directory key. Do this
+    // together with the account insert so a failed request cannot strand a
+    // privileged directory row that a later account would inherit.
+    if let Some(user) = store
+        .setup
+        .users
+        .iter_mut()
+        .find(|u| u.username.as_deref() == Some(username.as_str()))
+    {
+        user.name = name.clone();
+        user.role = role.clone();
+    } else if let Some(user) = store
+        .setup
+        .users
+        .iter_mut()
+        .find(|u| u.username.is_none() && u.name.eq_ignore_ascii_case(&name))
+    {
+        user.name = name.clone();
+        user.role = role.clone();
+        user.username = Some(username.clone());
+    } else {
+        store.setup.users.push(User {
+            name: name.clone(),
+            role: role.clone(),
+            username: Some(username.clone()),
+        });
+    }
     store.accounts.insert(
         email.clone(),
         Account {
@@ -4781,6 +5694,7 @@ pub async fn create_account(
             username: username.clone(),
             email: email.clone(),
             password_hash,
+            email_verified: false,
             plan: "free".into(),
             last_active: None,
         },
@@ -4806,7 +5720,7 @@ pub async fn serve_fallback(static_dir: Option<std::path::PathBuf>, req: Request
         return ApiError::not_found("route not found").into_response();
     };
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        return (
+        let mut response = (
             StatusCode::METHOD_NOT_ALLOWED,
             Json(crate::error::ApiErrorResponse::new(
                 "METHOD_NOT_ALLOWED",
@@ -4814,6 +5728,10 @@ pub async fn serve_fallback(static_dir: Option<std::path::PathBuf>, req: Request
             )),
         )
             .into_response();
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return response;
     }
     serve_static_file(&dir, &path).await
 }
@@ -4863,10 +5781,14 @@ async fn serve_static_file(dir: &std::path::Path, url_path: &str) -> Response {
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(mime_for(name)),
             );
-            headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static(cache_for(relative)),
-            );
+            // Cache by the file actually served: a client-side route resolved
+            // to index.html must never inherit the 1-hour static-file cache.
+            let cache = if name == "index.html" {
+                "no-store"
+            } else {
+                cache_for(relative)
+            };
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
             response
         }
         Err(_) => ApiError::not_found("not found").into_response(),
@@ -5000,7 +5922,9 @@ mod image_tests {
             | ApiError::Unauthorized(m)
             | ApiError::Forbidden(m)
             | ApiError::Conflict(m)
+            | ApiError::PayloadTooLarge(m)
             | ApiError::TooManyRequests(m)
+            | ApiError::NotImplemented(m)
             | ApiError::Internal(m) => m,
         }
     }

@@ -3,4 +3,9 @@
 /**
  * An immutable snapshot of a content item, captured before each edit.
  */
-export type ContentRevision = { revision: number, savedAt: string, author: string, note: string, title: string, body: string, excerpt: string, seoTitle: string, seoDescription: string, tags: Array<string>, status: string, };
+export type ContentRevision = { revision: number, savedAt: string, author: string, note: string, title: string, body: string, excerpt: string, seoTitle: string, seoDescription: string, tags: Array<string>, status: string, 
+/**
+ * Older revisions predate these fields; restoring one keeps the current
+ * value when the snapshot does not carry it.
+ */
+slug?: string | null, kind?: string | null, heroImageUrl?: string | null, };

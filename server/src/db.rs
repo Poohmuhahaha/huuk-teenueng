@@ -64,20 +64,35 @@ pub async fn save_snapshot_bytes_to_db(pool: &PgPool, bytes: &[u8]) -> Result<()
     let payload: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
 
+    // The pool-wide statement timeout (5s) is tuned for request-sized work; a
+    // large snapshot can legally exceed it. Widen it for this transaction only
+    // so a slow persist does not silently fail on every tick.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("cannot begin snapshot transaction: {e}"))?;
+    sqlx::query("SET LOCAL statement_timeout = '30s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("cannot extend snapshot statement timeout: {e}"))?;
     sqlx::query(
         r#"
         INSERT INTO app_state_snapshots (id, version, payload, updated_at)
-        VALUES (1, 2, $1, NOW())
+        VALUES (1, $1, $2, NOW())
         ON CONFLICT (id) DO UPDATE
         SET version = EXCLUDED.version,
             payload = EXCLUDED.payload,
             updated_at = NOW()
         "#,
     )
+    .bind(i64::from(crate::store::SNAPSHOT_VERSION))
     .bind(payload)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("failed to persist store snapshot to postgres: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("failed to commit store snapshot: {e}"))?;
 
     Ok(())
 }

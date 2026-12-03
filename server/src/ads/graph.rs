@@ -20,12 +20,16 @@ pub(crate) async fn graph_get(
         .query(&[("access_token", token)])
         .send()
         .await
-        .map_err(|e| format!("graph request failed: {e}"))?;
+        // `without_url` keeps the access token (a query parameter) out of the
+        // error text that is logged, persisted and returned to clients.
+        .map_err(|e| format!("graph request failed: {}", e.without_url()))?;
     let status = res.status();
-    let body: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("graph response was not JSON ({status}): {e}"))?;
+    let body: Value = res.json().await.map_err(|e| {
+        format!(
+            "graph response was not JSON ({status}): {}",
+            e.without_url()
+        )
+    })?;
     if let Some(err) = body.get("error") {
         let msg = err
             .get("message")
@@ -55,12 +59,14 @@ pub(crate) async fn graph_post(
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("graph request failed: {e}"))?;
+        .map_err(|e| format!("graph request failed: {}", e.without_url()))?;
     let status = res.status();
-    let body: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("graph response was not JSON ({status}): {e}"))?;
+    let body: Value = res.json().await.map_err(|e| {
+        format!(
+            "graph response was not JSON ({status}): {}",
+            e.without_url()
+        )
+    })?;
     if let Some(err) = body.get("error") {
         let msg = err
             .get("message")

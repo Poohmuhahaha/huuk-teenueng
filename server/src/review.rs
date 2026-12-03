@@ -27,6 +27,8 @@ pub const DEFAULT_EXPIRES_HOURS: i64 = 72;
 /// Hard cap: 30 days.
 pub const MAX_EXPIRES_HOURS: i64 = 720;
 pub const MAX_COMMENTS_PER_LINK: usize = 500;
+/// Maximum shareable links kept per content item (prevents unbounded growth).
+pub const MAX_LINKS_PER_CONTENT: usize = 20;
 pub const MAX_AUTHOR_NAME_CHARS: usize = 80;
 pub const MAX_COMMENT_BODY_CHARS: usize = 4000;
 pub const MAX_DECISION_NOTE_CHARS: usize = 2000;
@@ -132,19 +134,32 @@ pub async fn create_review_link(
 ) -> Result<Json<Value>, ApiError> {
     let mut store = s.write().await;
     let account = require_perm(&mut store, &headers, "content.publish")?;
+    let ws_id = active_workspace_id(&store, &headers)?;
+    let existing_links = store
+        .reviews
+        .iter()
+        .filter(|link| link.content_id == id && link.workspace_id == ws_id)
+        .count();
+    if existing_links >= MAX_LINKS_PER_CONTENT {
+        return Err(ApiError::bad_request(&format!(
+            "this content already has the maximum of {MAX_LINKS_PER_CONTENT} review links"
+        )));
+    }
+    // Entitlements belong to the workspace (the paying owner), not to whichever
+    // member happens to click the button.
     if let Some(email) = account.as_deref() {
-        let plan = store
+        let caller_plan = store
             .accounts
             .get(email)
             .map(|account| account.plan.as_str())
             .unwrap_or("free");
-        if !billing::allows_review_hub(plan) {
+        let plan = store.workspace_owner_plan(&ws_id, caller_plan);
+        if !billing::allows_review_hub(&plan) {
             return Err(ApiError::forbidden(
                 "the review hub is not included in this plan",
             ));
         }
     }
-    let ws_id = active_workspace_id(&store, &headers)?;
     if !content_in_workspace(&store, &id, &ws_id) {
         return Err(ApiError::not_found("content not found"));
     }
@@ -168,11 +183,13 @@ pub async fn create_review_link(
         created_at: created_at.clone(),
         expires_at: expires_at.clone(),
         revoked: false,
+        revoked_at: None,
         allow_download: body.allow_download,
         comments: Vec::new(),
         decision: None,
         decision_note: String::new(),
         decided_at: None,
+        decided_version: None,
     };
     let id = link.id.clone();
     store.reviews.push(link);
@@ -223,6 +240,7 @@ pub async fn list_review_links(
                     "allowDownload": link.allow_download,
                     "commentCount": link.comments.len(),
                     "decision": link.decision,
+                    "decisionVersion": link.decided_version,
                 })
             })
             .collect(),
@@ -244,6 +262,7 @@ pub async fn revoke_review_link(
         .find(|link| link.id == id && link.workspace_id == ws_id)
         .ok_or_else(|| ApiError::not_found("review link not found"))?;
     link.revoked = true;
+    link.revoked_at = Some(now_iso());
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -288,6 +307,10 @@ pub async fn get_public_review(
         "decision": link.decision,
         "decisionNote": link.decision_note,
         "decidedAt": link.decided_at,
+        "decisionVersion": link.decided_version,
+        "decisionStale": link
+            .decided_version
+            .is_some_and(|version| version != content.version),
         "comments": comments,
     })))
 }
@@ -357,14 +380,27 @@ pub async fn submit_public_review_decision(
         )));
     }
 
+    if store.reviews[index].decision.is_some() {
+        return Err(ApiError::conflict(
+            "a decision is already recorded for this link; create a new review link to re-review",
+        ));
+    }
     let decided_at = now_iso();
+    let content_id = store.reviews[index].content_id.clone();
+    let decided_version = store
+        .content
+        .iter()
+        .find(|content| content.id == content_id)
+        .map(|content| content.version);
     let link = &mut store.reviews[index];
     link.decision = Some(decision.to_string());
     link.decision_note = note.to_string();
     link.decided_at = Some(decided_at.clone());
+    link.decided_version = decided_version;
     Ok(Json(json!({
         "decision": decision,
         "decisionNote": note,
         "decidedAt": decided_at,
+        "decisionVersion": decided_version,
     })))
 }

@@ -65,6 +65,10 @@ pub async fn set_campaign_budget(
     if daily.is_none() && lifetime.is_none() {
         return Err("provide dailyBudget or lifetimeBudget".into());
     }
+    if daily.is_some() && lifetime.is_some() {
+        // Meta rejects a campaign PATCH that sends both budget types.
+        return Err("provide only one of dailyBudget or lifetimeBudget".into());
+    }
     if daily == Some(0) || lifetime == Some(0) {
         return Err("budgets must be greater than zero".into());
     }
@@ -136,6 +140,9 @@ pub async fn duplicate_campaign(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if new_id.is_empty() {
+        return Err("Meta did not return the copied campaign id".into());
+    }
     let mut store = state.write().await;
     if let Some(workspace) = store.workspace_mut(workspace_id) {
         push_audit(
