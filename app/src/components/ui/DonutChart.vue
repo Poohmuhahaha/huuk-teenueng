@@ -72,7 +72,7 @@ function select(item: DonutItem): void {
 
 <template>
   <div
-    :class="card ? 'card-fade p-4 sm:p-5 shadow-xs transition-all' : 'w-full'"
+    :class="card ? 'card-fade flat-card p-4 sm:p-5 shadow-xs transition-all' : 'w-full'"
   >
     <div v-if="!items.length || !total" class="text-muted text-sm py-8 text-center">No data yet.</div>
     <div v-else class="donut-layout flex flex-wrap items-center gap-4 min-w-0">
