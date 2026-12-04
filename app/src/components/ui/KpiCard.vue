@@ -52,7 +52,7 @@ const trendFormatted = computed(() => {
     :to="to"
     :role="interactive ? 'button' : undefined"
     :tabindex="interactive ? 0 : undefined"
-    class="card-fade group flex h-full flex-col justify-between p-4 sm:p-5 text-left no-underline text-inherit focus-visible:ring-2 focus-visible:ring-accent"
+    class="card-fade kpi-card group flex h-full flex-col justify-between p-4 sm:p-5 text-left no-underline text-inherit focus-visible:ring-2 focus-visible:ring-accent"
     :class="{ 'cursor-pointer': interactive || to }"
     @click="interactive ? pick() : undefined"
     @keydown.enter.prevent="interactive ? pick() : undefined"
@@ -179,3 +179,18 @@ const trendFormatted = computed(() => {
     </div>
   </component>
 </template>
+
+<style scoped>
+/* Flat gray KPI card — no fading gradient behind the numbers. */
+.kpi-card {
+  background: color-mix(in srgb, var(--ink) 5%, var(--surface));
+  background-image: none;
+  box-shadow: 0 1px 2px rgba(10, 10, 10, 0.04);
+}
+
+.kpi-card:hover {
+  background: color-mix(in srgb, var(--ink) 7%, var(--surface));
+  background-image: none;
+  box-shadow: 0 4px 12px rgba(10, 10, 10, 0.06);
+}
+</style>
