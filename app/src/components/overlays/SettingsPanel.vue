@@ -835,6 +835,25 @@ const PERMISSION_GROUPS: { labelKey: string; items: { key: Permission; labelKey:
 </template>
 
 <style scoped>
+/* Make settings inputs read as visible fill boxes, not floating text. */
+.settings-field-group .field {
+  background: color-mix(in srgb, var(--ink) 8%, var(--surface)) !important;
+  border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent) !important;
+  box-shadow: inset 0 1px 2px rgba(10, 10, 10, 0.05) !important;
+  padding: 10px 12px !important;
+  border-radius: 10px !important;
+}
+.settings-field-group .field:focus,
+.settings-field-group .field:focus-visible {
+  border-color: var(--ink) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 12%, transparent) !important;
+  outline: none;
+}
+.settings-checkbox-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--ink);
+}
 .settings-shell {
   display: flex;
   flex-direction: column;

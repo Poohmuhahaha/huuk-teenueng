@@ -121,7 +121,7 @@ function handleApplyUrl(): void {
 
     <div class="bg-popover-body">
       <div class="row" style="gap: 8px;">
-        <label class="btn btn-sm btn-upload w-auto">
+        <label class="btn btn-sm btn-upload flex-1 min-w-0">
           <svg
             width="14"
             height="14"
