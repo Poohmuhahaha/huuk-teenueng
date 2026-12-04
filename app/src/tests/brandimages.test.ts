@@ -125,44 +125,6 @@ describe('BrandPage images', () => {
     w.unmount()
   })
 
-  it('edits the style tokens and exports the brand kit', async () => {
-    const w = mountBrand()
-    await settle()
-    await flushPromises()
-
-    // Corner radius slider + number input stay in sync and persist.
-    const radius = w.find('.style-row input.style-num[type=number]')
-    await radius.setValue('4')
-    await radius.trigger('change')
-    await settle()
-    await flushPromises()
-    expect(brand.radius).toBe(4)
-
-    // Shadow segmented control.
-    const strong = w.findAll('.style-segmented button').find((b) => b.text() === 'Strong')!
-    await strong.trigger('click')
-    await settle()
-    await flushPromises()
-    expect(brand.shadow).toBe('strong')
-
-    // Export: copy the brand CSS.
-    const written: string[] = []
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText: async (text: string) => { written.push(text); return undefined } },
-    })
-    const copy = w.findAll('.style-export button').find((b) => b.text() === 'Copy CSS')!
-    await copy.trigger('click')
-    await settle()
-    await flushPromises()
-    expect(written).toHaveLength(1)
-    expect(written[0]).toContain(`--accent: ${brand.palette[0]};`)
-    expect(written[0]).toContain('--radius: 4px;')
-    expect(written[0]).toContain('--shadow-depth: strong;')
-    expect(w.text()).toContain('copied to the clipboard')
-    w.unmount()
-  })
-
   it('shows the allowed size range for each slot', async () => {
     const w = mountBrand()
     await settle()

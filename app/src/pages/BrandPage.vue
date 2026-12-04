@@ -20,7 +20,6 @@ import BrandVoiceStep from '@/components/brand/BrandVoiceStep.vue'
 import BrandLogosStep from '@/components/brand/BrandLogosStep.vue'
 import BrandPaletteStep from '@/components/brand/BrandPaletteStep.vue'
 import BrandTypographyStep from '@/components/brand/BrandTypographyStep.vue'
-import BrandStyleStep from '@/components/brand/BrandStyleStep.vue'
 import BrandMoodboardStep from '@/components/brand/BrandMoodboardStep.vue'
 import BrandFinishedStep from '@/components/brand/BrandFinishedStep.vue'
 import BrandPdfView from '@/components/brand/BrandPdfView.vue'
@@ -203,11 +202,15 @@ const PALETTE_USAGE: Record<(typeof PALETTE_SLOTS)[number], string> = {
   '4': 'brand.paletteUsageFourth',
 }
 const moodboardDraft = ref('')
-// ---- style tokens (Figma-flavored design controls) ----
-const styleDraft = ref({ radius: 12, fillOpacity: 100, strokeWidth: 0, shadow: 'soft' })
-const styleNotice = ref('')
-const styleErr = ref('')
-const styleBusy = ref(false)
+
+// The Style tab is not editable any more, but the printable brand book still
+// shows the stored/default style tokens.
+const pdfStyle = computed(() => ({
+  radius: brand.value?.radius ?? 12,
+  fillOpacity: brand.value?.fillOpacity ?? 100,
+  strokeWidth: brand.value?.strokeWidth ?? 0,
+  shadow: brand.value?.shadow ?? 'soft',
+}))
 
 // ---- step wizard (minimal card flow, reference layout) ----
 const STEPS = [
@@ -216,7 +219,6 @@ const STEPS = [
   { key: 'logos', title: 'brand.logos' },
   { key: 'palette', title: 'brand.paletteLabel' },
   { key: 'type', title: 'brand.typography' },
-  { key: 'style', title: 'brand.styleTitle' },
   { key: 'mood', title: 'brand.moodboard' },
 ] as const
 const step = ref(0)
@@ -224,7 +226,7 @@ const finished = ref(false)
 const bookTabs = ref<HTMLElement | null>(null)
 
 /** Keep the active chapter chip visible on phones, where the tab row is a
- * horizontal scroller narrower than the seven chapters. */
+ * horizontal scroller narrower than the six chapters. */
 function revealActiveChapter(): void {
   const nav = bookTabs.value
   if (!nav) return
@@ -481,157 +483,6 @@ onBeforeUnmount(() => {
     window.removeEventListener('click', onGlobalClick)
   }
 })
-
-watch(
-  brand,
-  (b) => {
-    if (!b) return
-    styleDraft.value = {
-      radius: Number.isFinite(b.radius) ? b.radius : 12,
-      fillOpacity: b.fillOpacity >= 5 ? b.fillOpacity : 100,
-      strokeWidth: Number.isFinite(b.strokeWidth) ? b.strokeWidth : 1,
-      shadow: ['none', 'soft', 'strong'].includes(b.shadow) ? b.shadow : 'soft',
-    }
-  },
-  { immediate: true },
-)
-
-async function saveStyle(): Promise<void> {
-  if (!canWrite.value || busy.value || !brand.value) return
-  styleNotice.value = ''
-  styleErr.value = ''
-  try {
-    await saveBrand.mutateAsync({ ...styleDraft.value })
-  } catch (e) {
-    styleErr.value = e instanceof Error ? e.message : String(e)
-  }
-}
-
-/** The brand kit as portable CSS (like copying styles out of Figma). */
-function styleCss(): string {
-  const b = brand.value
-  const lines = [':root {']
-  const palette = b?.palette ?? []
-  const slot = (i: number): string => palette[i] ?? ''
-  lines.push(`  --accent: ${slot(0)};`)
-  lines.push(`  --brand-1: ${slot(0)};`)
-  lines.push(`  --brand-2: ${slot(1)};`)
-  lines.push(`  --brand-3: ${slot(2)};`)
-  lines.push(`  --brand-4: ${slot(3)};`)
-  const fonts = b?.fonts ?? []
-  if (fonts[0]) lines.push(`  --font: "${fonts[0]}";`)
-  lines.push(`  --radius: ${styleDraft.value.radius}px;`)
-  lines.push(`  --accent-fill: ${styleDraft.value.fillOpacity}%;`)
-  lines.push(`  --stroke-w: ${styleDraft.value.strokeWidth}px;`)
-  lines.push(`  --shadow-depth: ${styleDraft.value.shadow};`)
-  lines.push('}')
-  return lines.join(String.fromCharCode(10))
-}
-
-async function copyStyleCss(): Promise<void> {
-  styleNotice.value = ''
-  styleErr.value = ''
-  styleBusy.value = true
-  try {
-    const text = styleCss()
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-    } else {
-      const area = document.createElement('textarea')
-      area.value = text
-      document.body.appendChild(area)
-      area.select()
-      document.execCommand('copy')
-      area.remove()
-    }
-    styleNotice.value = t('brand.styleCopied')
-  } catch (e) {
-    styleErr.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    styleBusy.value = false
-  }
-}
-
-function downloadBrandJson(): void {
-  styleNotice.value = ''
-  styleErr.value = ''
-  const blob = new Blob([JSON.stringify(brand.value, null, 2)], { type: 'application/json' })
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(blob)
-  link.download = 'brand-kit.json'
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  styleNotice.value = t('brand.styleDownloaded')
-}
-
-/**
- * Only the known brand-kit keys survive an import, each one type-checked and
- * clamped, so a hand-edited or foreign JSON file can never break the site.
- */
-function sanitizeBrandJson(raw: unknown): Partial<Brand> | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const src = raw as Record<string, unknown>
-  const out: Partial<Brand> = {}
-  for (const key of ['channel', 'positioning', 'slogan', 'audience', 'voice'] as const) {
-    if (typeof src[key] === 'string') out[key] = src[key] as string
-  }
-  for (const key of ['dos', 'donts', 'palette', 'fonts', 'logos', 'moodboard'] as const) {
-    const value = src[key]
-    if (Array.isArray(value)) {
-      out[key] = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    }
-  }
-  const clamp = (value: unknown, min: number, max: number): number | undefined =>
-    typeof value === 'number' && Number.isFinite(value)
-      ? Math.min(max, Math.max(min, Math.round(value)))
-      : undefined
-  const radius = clamp(src.radius, 0, 24)
-  if (radius !== undefined) out.radius = radius
-  const fillOpacity = clamp(src.fillOpacity, 5, 100)
-  if (fillOpacity !== undefined) out.fillOpacity = fillOpacity
-  const strokeWidth = clamp(src.strokeWidth, 0, 3)
-  if (strokeWidth !== undefined) out.strokeWidth = strokeWidth
-  if (typeof src.shadow === 'string' && ['none', 'soft', 'strong'].includes(src.shadow)) {
-    out.shadow = src.shadow
-  }
-  return Object.keys(out).length ? out : null
-}
-
-function readText(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result ?? ''))
-    reader.onerror = () => reject(new Error(t('brand.styleImportInvalid')))
-    reader.readAsText(file)
-  })
-}
-
-async function importBrandJson(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file || !canWrite.value) return
-  styleNotice.value = ''
-  styleErr.value = ''
-  styleBusy.value = true
-  try {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(await readText(file))
-    } catch {
-      throw new Error(t('brand.styleImportInvalid'))
-    }
-    const patch = sanitizeBrandJson(parsed)
-    if (!patch) throw new Error(t('brand.styleImportInvalid'))
-    await saveBrand.mutateAsync(patch)
-    styleNotice.value = t('brand.styleImported')
-  } catch (e) {
-    styleErr.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    styleBusy.value = false
-  }
-}
 
 const copiedSlot = ref('')
 
@@ -1235,25 +1086,9 @@ async function removeDont(index: number): Promise<void> {
         @import-fonts="importFonts"
       />
 
-      <!-- 5 · style -->
-      <BrandStyleStep
-        v-show="step === 5 && !finished"
-        :style-draft="styleDraft"
-        :can-write="canWrite"
-        :busy="busy"
-        :style-busy="styleBusy"
-        :style-notice="styleNotice"
-        :style-err="styleErr"
-        @save-style="saveStyle"
-        @set-shadow="(opt) => { styleDraft.shadow = opt; saveStyle() }"
-        @copy-style-css="copyStyleCss"
-        @download-brand-json="downloadBrandJson"
-        @import-brand-json="importBrandJson"
-      />
-
-      <!-- 6 · moodboard -->
+      <!-- 5 · moodboard -->
       <BrandMoodboardStep
-        v-show="step === 6 && !finished"
+        v-show="step === 5 && !finished"
         :moodboard="moodboard"
         :can-write="canWrite"
         :uploading-slot="uploadingSlot"
@@ -1277,14 +1112,14 @@ async function removeDont(index: number): Promise<void> {
         @restart-step="restartStep"
       />
 
-      <!-- PRINTABLE BRAND GUIDELINE BOOK: 7 Chapters of the 16:9 Brand Card -->
+      <!-- Printable brand guideline slides -->
       <BrandPdfView
         :brand="brand"
         :active-brand-bg="activeBrandBg"
         :custom-bg-style="customBgStyle"
         :logo-slots="logoSlots"
         :palette-draft="paletteDraft"
-        :style-draft="styleDraft"
+        :style-draft="pdfStyle"
         :moodboard="moodboard"
         :logo-labels="LOGO_LABELS"
         :palette-slots="PALETTE_SLOTS"

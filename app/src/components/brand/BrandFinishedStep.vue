@@ -16,7 +16,7 @@ const emit = defineEmits<{
     <div class="brand-finished-card">
       <span class="brand-finished-badge">Brand Guidelines Complete</span>
       <div class="brand-finished-name">{{ brand.channel || 'Studio Channel' }}</div>
-      <p class="brand-finished-desc">All 7 chapters configured and ready for presentation.</p>
+      <p class="brand-finished-desc">All 6 chapters configured and ready for presentation.</p>
       <div class="brand-finished-actions">
         <button type="button" class="btn btn-primary btn-finished-export" @click="emit('export-pdf')">
           Export PDF
