@@ -5944,8 +5944,7 @@ header.topbar .in-topbar .tabselect-item.active {
 
 /* Brand pages: use the card height instead of leaving dead space below. */
 .brandpage .brand-body:has(.palette-grid),
-.brandpage .brand-body:has(.font-grid),
-.brandpage .brand-body:has(.style-panel) {
+.brandpage .brand-body:has(.font-grid) {
   align-content: stretch;
 }
 
@@ -6036,9 +6035,15 @@ header.topbar .in-topbar .tabselect-item.active {
   align-content: center;
 }
 
+.brandpage .brand-body:has(.style-panel) {
+  align-content: center;
+}
+
 .brandpage .brand-body:has(.style-panel) > .panel {
   height: auto;
   min-height: 0;
+  width: 100%;
+  justify-self: stretch;
   padding: 20px 24px;
   box-sizing: border-box;
 }
