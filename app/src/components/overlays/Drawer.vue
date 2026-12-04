@@ -16,6 +16,10 @@ const props = withDefaults(
     dismissable?: boolean
     /** Show the × close button in the header. */
     closable?: boolean
+    /** Float the side sheet at content height (capped) instead of full height. */
+    fit?: boolean
+    /** Max height for a fit sheet; defaults to min(820px, 100dvh - 48px). */
+    maxHeight?: string
   }>(),
   { side: 'right', width: '360px', dismissable: true, closable: true },
 )
@@ -89,6 +93,10 @@ const drawerStyle = computed(() => {
   const styles: Record<string, string> = {}
   if (props.side !== 'bottom') {
     styles.width = props.width
+    if (props.fit) {
+      styles.maxHeight = props.maxHeight ?? 'min(820px, calc(100dvh - 48px))'
+      styles.boxShadow = '0 18px 60px rgba(0, 0, 0, 0.22)'
+    }
   } else if (isDragging.value || dragY.value !== 0) {
     styles.transform = `translate3d(0, ${Math.max(0, dragY.value)}px, 0)`
     if (isDragging.value) {
@@ -127,12 +135,16 @@ const drawerStyle = computed(() => {
       @click.self="dismissable ? open = false : null"
     >
       <aside
-        class="p-drawer flex flex-col bg-surface border border-line shadow-[0_-12px_40px_rgba(0,0,0,0.22)] overflow-hidden"
+        class="p-drawer flex flex-col bg-surface border border-line overflow-hidden"
         :class="[
-          side === 'right' ? 'ml-auto h-full rounded-l-2xl max-w-[94vw]' : '',
-          side === 'left' ? 'mr-auto h-full rounded-r-2xl max-w-[94vw]' : '',
+          side === 'right'
+            ? fit
+              ? 'ml-auto my-4 mr-4 h-auto max-w-[calc(100vw-32px)] rounded-2xl self-start md:my-6 md:mr-6'
+              : 'ml-auto h-full rounded-l-2xl max-w-[94vw] shadow-[-12px_0_40px_rgba(0,0,0,0.22)]'
+            : '',
+          side === 'left' ? 'mr-auto h-full rounded-r-2xl max-w-[94vw] shadow-[12px_0_40px_rgba(0,0,0,0.22)]' : '',
           side === 'bottom'
-            ? 'w-full max-w-none rounded-t-[20px] h-[calc(100%-12px)] max-h-[calc(100%-12px)] border-b-0'
+            ? 'w-full max-w-none rounded-t-[20px] h-[calc(100%-12px)] max-h-[calc(100%-12px)] border-b-0 shadow-[0_-12px_40px_rgba(0,0,0,0.22)]'
             : '',
           isDragging ? 'is-dragging' : '',
         ]"
@@ -157,7 +169,7 @@ const drawerStyle = computed(() => {
           <h3 v-if="title" :id="titleId" class="m-0 text-lg font-display text-ink truncate pointer-events-none">{{ title }}</h3>
           <button v-if="closable" type="button" class="p-drawer-x w-auto bg-transparent border-0 text-[26.4px] leading-none text-muted cursor-pointer p-0 hover:text-ink" :aria-label="t('common.close')" @click="open = false">×</button>
         </header>
-        <div class="flex-1 overflow-y-auto p-4"><slot /></div>
+        <div class="flex-1 min-h-0 overflow-y-auto p-4"><slot /></div>
         <footer v-if="$slots.footer" class="flex justify-end gap-2.5 p-3 px-4 border-t border-line flex-none"><slot name="footer" /></footer>
       </aside>
     </div>
