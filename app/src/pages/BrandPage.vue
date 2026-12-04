@@ -365,7 +365,8 @@ async function onPickBgFile(event: Event): Promise<void> {
   try {
     const { url } = await uploadImage.mutateAsync({
       name: `cover-${device}.jpg`,
-      data: result,
+      // The API expects raw base64; cropCover returns a data URL.
+      data: result.replace(/^data:[^,]+,/, ''),
       kind: 'cover',
     })
     await saveCover(device, url)
