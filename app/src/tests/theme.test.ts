@@ -12,7 +12,7 @@ function brand(): Brand {
     palette: ['#123456'],
     fonts: [],
     logos: [], moodboard: [],
-    radius: 8, fillOpacity: 100, strokeWidth: 1, shadow: 'soft',
+    coverDesktop: '', coverMobile: '', radius: 8, fillOpacity: 100, strokeWidth: 1, shadow: 'soft',
   }
 }
 

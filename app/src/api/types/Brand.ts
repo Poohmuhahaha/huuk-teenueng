@@ -10,6 +10,14 @@ logos: Array<string>,
  */
 moodboard: Array<string>, 
 /**
+ * Desktop (16:9) brand card cover URL.
+ */
+coverDesktop: string, 
+/**
+ * Mobile (9:16) brand card cover URL.
+ */
+coverMobile: string, 
+/**
  * Corner radius in px for the whole site (0–24, default 12).
  */
 radius: number, 

@@ -12,7 +12,7 @@ function brand(patch: Partial<Brand>): Brand {
   return {
     channel: '', positioning: '', slogan: '', audience: '', voice: '',
     dos: [], donts: [], palette: [], fonts: [], logos: [], moodboard: [],
-    radius: 12, fillOpacity: 100, strokeWidth: 1, shadow: 'soft', ...patch,
+    coverDesktop: '', coverMobile: '', radius: 12, fillOpacity: 100, strokeWidth: 1, shadow: 'soft', ...patch,
   }
 }
 

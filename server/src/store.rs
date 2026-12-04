@@ -3376,6 +3376,8 @@ impl Store {
                     fonts: vec!["Noto Sans Thai".into(), "DejaVu Sans".into()],
                     logos: vec![],
                     moodboard: vec![],
+                    cover_desktop: String::new(),
+                    cover_mobile: String::new(),
                     radius: 12,
                     fill_opacity: 100,
                     stroke_width: 1,

@@ -270,6 +270,12 @@ pub struct Brand {
     /// Moodboard image URLs (references, product shots, ...).
     #[serde(default)]
     pub moodboard: Vec<String>,
+    /// Desktop (16:9) brand card cover URL.
+    #[serde(default)]
+    pub cover_desktop: String,
+    /// Mobile (9:16) brand card cover URL.
+    #[serde(default)]
+    pub cover_mobile: String,
     /// Corner radius in px for the whole site (0–24, default 12).
     #[serde(default = "default_radius")]
     pub radius: u8,
@@ -588,6 +594,8 @@ impl Brand {
             fonts: vec![],
             logos: vec![],
             moodboard: vec![],
+            cover_desktop: String::new(),
+            cover_mobile: String::new(),
             radius: 12,
             fill_opacity: 100,
             stroke_width: 1,
@@ -814,6 +822,8 @@ pub struct BrandPatch {
     pub fonts: Option<Vec<String>>,
     pub logos: Option<Vec<String>>,
     pub moodboard: Option<Vec<String>>,
+    pub cover_desktop: Option<String>,
+    pub cover_mobile: Option<String>,
     pub radius: Option<u8>,
     pub fill_opacity: Option<u8>,
     pub stroke_width: Option<u8>,

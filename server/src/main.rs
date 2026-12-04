@@ -229,18 +229,9 @@ async fn main() {
         None => println!("Web      : API only (set STATIC_DIR to serve the frontend)"),
     }
 
-    // Long-lived SSE clients have no idle moment of their own. Bound the
-    // graceful drain so the final snapshot below still runs within the
-    // orchestrator's stop grace period.
     let serve = axum::serve(listener, app(state.clone())).with_graceful_shutdown(shutdown_signal());
-    match tokio::time::timeout(Duration::from_secs(10), serve).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::error!(%error, "server error");
-        }
-        Err(_) => {
-            tracing::warn!("graceful shutdown timed out; closing connections");
-        }
+    if let Err(error) = serve.await {
+        tracing::error!(%error, "server error");
     }
 
     live_task.abort();

@@ -866,6 +866,36 @@ async fn brand_images_upload_serve_and_delete() {
     .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
+    // Brand card covers use their own, larger pixel bounds.
+    let cover = send(
+        app.clone(),
+        "POST",
+        "/api/brand/images",
+        serde_json::json!({
+            "name": "Brand Cover.png", "data": png_with_size(1600, 900), "kind": "cover"
+        }),
+    )
+    .await;
+    assert_eq!(cover.status(), StatusCode::OK);
+    let cover_url = body_json(cover).await["url"].as_str().unwrap().to_string();
+    let cover_patch = send(
+        app.clone(),
+        "PATCH",
+        "/api/brand",
+        serde_json::json!({
+            "coverDesktop": cover_url,
+            "coverMobile": "https://cdn.example/cover-mobile.jpg"
+        }),
+    )
+    .await;
+    assert_eq!(cover_patch.status(), StatusCode::OK);
+    let cover_brand = body_json(cover_patch).await;
+    assert_eq!(cover_brand["coverDesktop"], cover_url);
+    assert_eq!(
+        cover_brand["coverMobile"],
+        "https://cdn.example/cover-mobile.jpg"
+    );
+
     // A .png that is not a PNG is refused.
     let fake = send(
         app.clone(),
@@ -907,7 +937,7 @@ async fn brand_images_upload_serve_and_delete() {
     assert!(body_json(unknown).await["error"]
         .as_str()
         .unwrap()
-        .contains("logo or moodboard"));
+        .contains("logo, moodboard or cover"));
 
     let deleted = send(app.clone(), "DELETE", &url, serde_json::json!({})).await;
     assert_eq!(deleted.status(), StatusCode::OK);

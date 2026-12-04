@@ -3119,10 +3119,17 @@ const BRAND_IMAGE_BOUNDS: ImageBounds = ImageBounds {
     max: (500, 500),
 };
 
-/// Which bounds apply to an upload (both slots share the same rule).
+/// Brand card covers are cropped by the client to 16:9 or 9:16.
+const COVER_IMAGE_BOUNDS: ImageBounds = ImageBounds {
+    min: (640, 360),
+    max: (1920, 1920),
+};
+
+/// Which bounds apply to an upload.
 fn image_bounds(kind: &str) -> Option<ImageBounds> {
     match kind {
         "logo" | "moodboard" => Some(BRAND_IMAGE_BOUNDS),
+        "cover" => Some(COVER_IMAGE_BOUNDS),
         _ => None,
     }
 }
@@ -3203,7 +3210,7 @@ pub fn image_dimensions(name: &str, bytes: &[u8]) -> Option<(u32, u32)> {
 /// Enforces the kind's pixel bounds; `Err` carries a user-facing message.
 fn check_image_bounds(kind: &str, width: u32, height: u32) -> Result<ImageBounds, ApiError> {
     let bounds = image_bounds(kind)
-        .ok_or_else(|| ApiError::bad_request("kind must be logo or moodboard"))?;
+        .ok_or_else(|| ApiError::bad_request("kind must be logo, moodboard or cover"))?;
     if width < bounds.min.0 || height < bounds.min.1 {
         return Err(ApiError::bad_request(&format!(
             "{kind} images must be at least {}×{} px (got {width}×{height})",
@@ -3459,6 +3466,8 @@ pub async fn delete_brand_image(
                     .logos
                     .iter()
                     .chain(workspace.brand.moodboard.iter())
+                    .chain(std::iter::once(&workspace.brand.cover_desktop))
+                    .chain(std::iter::once(&workspace.brand.cover_mobile))
                     .any(|url| url.ends_with(&suffix))
         });
         if !is_deployment_owner && used_by_other_workspace {
@@ -3509,6 +3518,12 @@ pub async fn delete_brand_image(
                 .brand
                 .moodboard
                 .retain(|url| !url.ends_with(&suffix));
+            if workspace.brand.cover_desktop.ends_with(&suffix) {
+                workspace.brand.cover_desktop.clear();
+            }
+            if workspace.brand.cover_mobile.ends_with(&suffix) {
+                workspace.brand.cover_mobile.clear();
+            }
         }
     }
     tracing::info!(image = %name, "brand image deleted");
@@ -3619,6 +3634,14 @@ pub async fn save_brand(
             validate_brand_image_url(url)?;
         }
         b.moodboard = v;
+    }
+    if let Some(v) = patch.cover_desktop {
+        validate_brand_image_url(&v)?;
+        b.cover_desktop = v;
+    }
+    if let Some(v) = patch.cover_mobile {
+        validate_brand_image_url(&v)?;
+        b.cover_mobile = v;
     }
     if let Some(v) = patch.radius {
         if v > 24 {
@@ -5911,7 +5934,7 @@ mod image_tests {
         assert!(wide.contains("at most 500×500"), "{wide}");
 
         let unknown = message(check_image_bounds("banner", 400, 400).unwrap_err());
-        assert!(unknown.contains("logo or moodboard"), "{unknown}");
+        assert!(unknown.contains("logo, moodboard or cover"), "{unknown}");
     }
 
     fn message(error: crate::error::ApiError) -> String {

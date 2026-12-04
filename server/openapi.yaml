@@ -2197,6 +2197,12 @@ components:
           maxItems: 12
           items: { type: string }
           description: Moodboard image URLs (uploaded or https).
+        coverDesktop:
+          type: string
+          description: 16:9 brand card cover URL (uploaded or https).
+        coverMobile:
+          type: string
+          description: 9:16 brand card cover URL (uploaded or https).
     BrandPatch:
       type: object
       properties:
@@ -2209,6 +2215,8 @@ components:
         donts: { type: array, items: { type: string } }
         palette: { type: array, items: { type: string } }
         fonts: { type: array, items: { type: string } }
+        coverDesktop: { type: string }
+        coverMobile: { type: string }
     PlatformConnection:
       type: object
       required: [id, status, handle, externalId, scopes, tokenType, mediaCount, note]

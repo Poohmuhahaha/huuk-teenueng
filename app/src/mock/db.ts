@@ -133,6 +133,10 @@ export interface Brand {
   logos: string[]
   /** Moodboard image URLs. */
   moodboard: string[]
+  /** Desktop (16:9) brand card cover URL. */
+  coverDesktop: string
+  /** Mobile (9:16) brand card cover URL. */
+  coverMobile: string
   /** Corner radius in px for the whole site (0–24). */
   radius: number
   /** Accent fill strength in percent for solid surfaces (5–100). */
@@ -339,6 +343,8 @@ export const brand: Brand = {
   fonts: ['Noto Sans Thai', 'DejaVu Sans'],
   logos: [],
   moodboard: [],
+  coverDesktop: '',
+  coverMobile: '',
   radius: 12,
   fillOpacity: 100,
   strokeWidth: 0,

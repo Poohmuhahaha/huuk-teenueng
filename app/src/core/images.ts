@@ -1,6 +1,6 @@
 // Brand image rules shared by the Brand page and the mock API: which slots
 // exist, the accepted formats, and the pixel bounds the server enforces.
-export type BrandImageKind = 'logo' | 'moodboard'
+export type BrandImageKind = 'logo' | 'moodboard' | 'cover'
 
 export interface ImageBounds {
   minWidth: number
@@ -13,6 +13,8 @@ export const IMAGE_BOUNDS: Record<BrandImageKind, ImageBounds> = {
   // Every brand image is capped at 500x500 px so the kit stays light.
   logo: { minWidth: 32, minHeight: 32, maxWidth: 500, maxHeight: 500 },
   moodboard: { minWidth: 32, minHeight: 32, maxWidth: 500, maxHeight: 500 },
+  // Client-cropped brand card covers: 16:9 (1600×900) or 9:16 (1080×1920).
+  cover: { minWidth: 640, minHeight: 360, maxWidth: 1920, maxHeight: 1920 },
 }
 
 /** Accepted raster formats (the server sniffs the same list). */

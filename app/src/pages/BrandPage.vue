@@ -109,7 +109,7 @@ function obPickCover(event: Event): void {
 }
 
 function obApplyCoverUrl(): void {
-  applyBgUrl()
+  void applyBgUrl()
 }
 
 async function obPickLogo(event: Event): Promise<void> {
@@ -249,62 +249,23 @@ function restartStep(): void {
 }
 
 // ---- Brand Card Background Customization (Desktop & Mobile Independent) ----
-const BG_VERSION_KEY = 'huuk_brand_bg_version'
-const BG_VERSION = '3'
+// The cover lives in the workspace brand record, not localStorage, so every
+// browser signed into the account sees the same desktop/mobile cover.
+const customBgDesktop = ref('')
+const customBgMobile = ref('')
 
-function removeStoredBackgrounds(): void {
-  if (typeof window === 'undefined') return
-  try {
+// Older builds cached the demo cover in localStorage. Remove those keys once;
+// the workspace brand is the only source of truth now.
+try {
+  if (typeof window !== 'undefined') {
     for (let i = localStorage.length - 1; i >= 0; i -= 1) {
-      const key = localStorage.key(i) || ''
-      if (key.startsWith('huuk_brand_bg') && key !== BG_VERSION_KEY) {
-        localStorage.removeItem(key)
-      }
+      const key = localStorage.key(i) ?? ''
+      if (key.startsWith('huuk_brand_bg')) localStorage.removeItem(key)
     }
-  } catch {
-    // storage can be unavailable in private mode — no background is fine
   }
+} catch {
+  // storage can be unavailable in private mode; nothing to migrate
 }
-
-// Backgrounds are local-only and older builds seeded unusable demo images
-// (including a cow placeholder). Drop all pre-v2 values once, then let users
-// upload a real cover again.
-function migrateStoredBackgrounds(): void {
-  if (typeof window === 'undefined') return
-  try {
-    if (localStorage.getItem(BG_VERSION_KEY) === BG_VERSION) return
-    removeStoredBackgrounds()
-    localStorage.setItem(BG_VERSION_KEY, BG_VERSION)
-  } catch {
-    // ignore unavailable storage
-  }
-}
-
-function loadStoredBg(key: string): string {
-  if (typeof window === 'undefined') return ''
-  try {
-    return localStorage.getItem(key) || ''
-  } catch {
-    return ''
-  }
-}
-
-migrateStoredBackgrounds()
-const customBgDesktop = ref<string>(onboarding.value ? '' : loadStoredBg('huuk_brand_bg_desktop') || loadStoredBg('huuk_brand_bg'))
-const customBgMobile = ref<string>(onboarding.value ? '' : loadStoredBg('huuk_brand_bg_mobile'))
-
-// First-run setup must never inherit a cached cover: not from a demo, not from
-// a previous workspace. The user picks the cover in step 2 or leaves it blank.
-watch(
-  onboarding,
-  (isOnboarding) => {
-    if (!isOnboarding) return
-    customBgDesktop.value = ''
-    customBgMobile.value = ''
-    removeStoredBackgrounds()
-  },
-  { immediate: true },
-)
 
 const activeBrandBg = computed(() => customBgDesktop.value || customBgMobile.value || '')
 
@@ -347,7 +308,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
-/** Crop a picked cover to the exact card ratio before caching it. */
+/** Crop a picked cover to the exact card ratio before uploading it. */
 async function cropCover(file: File, device: 'desktop' | 'mobile'): Promise<string> {
   const source = await readFile(file)
   const image = await loadImage(source)
@@ -378,6 +339,16 @@ async function cropCover(file: File, device: 'desktop' | 'mobile'): Promise<stri
   return canvas.toDataURL('image/jpeg', 0.88)
 }
 
+async function saveCover(device: 'desktop' | 'mobile', url: string): Promise<void> {
+  try {
+    await saveBrand.mutateAsync(device === 'desktop' ? { coverDesktop: url } : { coverMobile: url })
+    if (device === 'desktop') customBgDesktop.value = url
+    else customBgMobile.value = url
+  } catch (e) {
+    imageError.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
 async function onPickBgFile(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -391,71 +362,31 @@ async function onPickBgFile(event: Event): Promise<void> {
     imageError.value = e instanceof Error ? e.message : String(e)
     return
   }
-  if (device === 'desktop') {
-    customBgDesktop.value = result
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('huuk_brand_bg_desktop', result)
-        localStorage.setItem('huuk_brand_bg', result)
-      } catch (err) {
-        console.warn('Could not cache background to localStorage', err)
-      }
-    }
-  } else {
-    customBgMobile.value = result
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('huuk_brand_bg_mobile', result)
-      } catch (err) {
-        console.warn('Could not cache mobile background to localStorage', err)
-      }
-    }
+  try {
+    const { url } = await uploadImage.mutateAsync({
+      name: `cover-${device}.jpg`,
+      data: result,
+      kind: 'cover',
+    })
+    await saveCover(device, url)
+  } catch (e) {
+    imageError.value = e instanceof Error ? e.message : String(e)
   }
 }
 
-function applyBgUrl(urlVal?: string): void {
+async function applyBgUrl(urlVal?: string): Promise<void> {
   const url = (typeof urlVal === 'string' ? urlVal : bgUrlDraft.value).trim()
   if (!url) return
-  if (bgTargetDevice.value === 'desktop') {
-    customBgDesktop.value = url
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('huuk_brand_bg_desktop', url)
-        localStorage.setItem('huuk_brand_bg', url)
-      } catch (err) {
-        console.warn('Could not cache background to localStorage', err)
-      }
-    }
-  } else {
-    customBgMobile.value = url
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('huuk_brand_bg_mobile', url)
-      } catch (err) {
-        console.warn('Could not cache mobile background to localStorage', err)
-      }
-    }
+  if (!url.startsWith('https://') && !url.startsWith('/api/brand/images/')) {
+    imageError.value = 'Use an https image URL or upload a cover file.'
+    return
   }
+  await saveCover(bgTargetDevice.value, url)
   bgUrlDraft.value = ''
 }
 
-function clearBg(): void {
-  if (bgTargetDevice.value === 'desktop') {
-    customBgDesktop.value = ''
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.removeItem('huuk_brand_bg_desktop')
-        if (!customBgMobile.value) localStorage.removeItem('huuk_brand_bg')
-      } catch {}
-    }
-  } else {
-    customBgMobile.value = ''
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.removeItem('huuk_brand_bg_mobile')
-      } catch {}
-    }
-  }
+async function clearBg(): Promise<void> {
+  await saveCover(bgTargetDevice.value, '')
   bgUrlDraft.value = ''
 }
 
@@ -737,6 +668,8 @@ watch(
   (b) => {
     if (!b) return
     paletteDraft.value = [0, 1, 2, 3].map((i) => b.palette[i] ?? '')
+    customBgDesktop.value = b.coverDesktop ?? ''
+    customBgMobile.value = b.coverMobile ?? ''
   },
   { immediate: true },
 )

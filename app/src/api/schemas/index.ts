@@ -143,6 +143,8 @@ export const BrandSchema = z.object({
   fonts: z.array(z.string()),
   logos: z.array(z.string()),
   moodboard: z.array(z.string()),
+  coverDesktop: z.string(),
+  coverMobile: z.string(),
   radius: z.number(),
   fillOpacity: z.number(),
   strokeWidth: z.number(),
