@@ -168,3 +168,71 @@ function handleApplyUrl(): void {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* Make the upload/URL controls read as visible fill boxes inside the popover. */
+.btn-upload {
+  background: color-mix(in srgb, var(--ink) 7%, var(--surface)) !important;
+  border: 1px solid color-mix(in srgb, var(--ink) 24%, transparent) !important;
+  color: var(--ink);
+  font-weight: 700;
+  justify-content: center;
+}
+.btn-upload:hover {
+  background: color-mix(in srgb, var(--ink) 12%, var(--surface)) !important;
+  border-color: var(--ink) !important;
+}
+.bg-url-row .field {
+  background: color-mix(in srgb, var(--ink) 8%, var(--surface)) !important;
+  border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent) !important;
+  border-radius: 10px !important;
+  padding: 10px 12px !important;
+  box-shadow: inset 0 1px 2px rgba(10, 10, 10, 0.05) !important;
+  color: var(--ink);
+}
+.bg-url-row .field:focus {
+  border-color: var(--ink) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 12%, transparent) !important;
+}
+.bg-url-row .btn {
+  background: var(--ink) !important;
+  border-color: var(--ink) !important;
+  color: var(--surface) !important;
+}
+.bg-url-row .btn:disabled {
+  opacity: 0.45;
+}
+
+/* Preview badge + empty state (the template uses these class names). */
+.edit-preview-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.edit-preview-empty {
+  margin-top: 26px;
+  padding: 8px;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12px;
+  text-align: center;
+}
+.edit-preview-mobile {
+  width: 100%;
+  height: 100%;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+</style>
