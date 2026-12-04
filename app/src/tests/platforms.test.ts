@@ -39,22 +39,16 @@ describe('SocialMediaBar (wireframe)', () => {
     await settle()
     await flushPromises()
     expect(w.text()).toContain('Social Media')
-    expect(w.findAll('input[type="checkbox"]')).toHaveLength(12)
+    expect(w.findAll('input[type="checkbox"]')).toHaveLength(6)
     const text = w.text()
-    for (const name of ['Meta', 'YouTube', 'TikTok', 'LinkedIn', 'Threads', 'Pinterest', 'Bluesky', 'X', 'Google Business', 'Instagram', 'Substack', 'Mastodon']) {
+    for (const name of ['Meta', 'YouTube', 'TikTok', 'LinkedIn', 'Threads', 'Instagram']) {
       expect(text).toContain(name)
     }
     expect(PLATFORMS.map((p) => p.id)).toEqual([
       'linkedin',
       'threads',
-      'pinterest',
-      'bluesky',
       'youtube',
-      'x',
-      'google_business',
       'instagram',
-      'substack',
-      'mastodon',
       'tiktok',
       'meta',
     ])

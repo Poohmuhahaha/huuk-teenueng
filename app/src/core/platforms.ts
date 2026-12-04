@@ -415,7 +415,20 @@ export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
   },
 }
 
-export const PLATFORMS: PlatformMeta[] = Object.values(PLATFORM_META)
+// Archived for now: these slots stay defined so old data still resolves, but
+// they are hidden from the Connections page and channel picker.
+export const ARCHIVED_PLATFORM_IDS: PlatformId[] = [
+  'pinterest',
+  'bluesky',
+  'x',
+  'google_business',
+  'substack',
+  'mastodon',
+]
+
+export const PLATFORMS: PlatformMeta[] = Object.values(PLATFORM_META).filter(
+  (platform) => !ARCHIVED_PLATFORM_IDS.includes(platform.id),
+)
 
 export const FEED_META: Record<FeedPlatformId, { name: string; feed: PlatformMeta['feed'] }> = {
   linkedin: { name: 'LinkedIn', feed: PLATFORM_META.linkedin.feed },
