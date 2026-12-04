@@ -69,22 +69,22 @@ describe('brand font browser (UI)', () => {
     w.unmount()
   }, 15000)
 
-  it('suggests common fonts and saves the picked one', async () => {
+  it('suggests the shared font families and saves the picked one', async () => {
     await router.push('/brand')
     await router.isReady()
     const w = mountPage()
 
     await vi.waitFor(() => {
-      const choice = w.findAll('.font-choice').find((c) => c.text().trim() === 'Aa Bb 123Kanit')
+      const choice = w.findAll('.font-choice').find((c) => c.text().trim() === 'Aa Bb 123Sans-serif')
       expect(choice).toBeTruthy()
       expect(choice?.attributes('disabled')).toBeUndefined()
     }, { timeout: 8000 })
 
-    const pick = w.findAll('.font-choice').find((c) => c.text().trim() === 'Aa Bb 123Kanit')
+    const pick = w.findAll('.font-choice').find((c) => c.text().trim() === 'Aa Bb 123Sans-serif')
     await pick?.trigger('click')
 
     await vi.waitFor(async () => {
-      expect((await api.getBrand()).fonts[0]).toBe('Kanit')
+      expect((await api.getBrand()).fonts[0]).toBe('sans-serif')
     }, { timeout: 8000 })
     w.unmount()
   }, 15000)

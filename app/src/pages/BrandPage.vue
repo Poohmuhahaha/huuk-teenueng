@@ -30,9 +30,10 @@ const { data: brand, isPending, isError, error: loadError, refetch } = useBrand(
 const saveBrand = useSaveBrand()
 const { can } = usePermission()
 const canWrite = computed(() => can('brand.write'))
+const props = withDefaults(defineProps<{ forceOnboarding?: boolean }>(), { forceOnboarding: false })
 const route = useRoute()
 const router = useRouter()
-const onboarding = computed(() => route.query.onboarding === '1')
+const onboarding = computed(() => props.forceOnboarding || route.query.onboarding === '1')
 
 // ---- first-run brand onboarding wizard ----
 const obStep = ref(0)
@@ -45,7 +46,7 @@ const obBusy = ref(false)
 const obInitialized = ref(false)
 
 const obStepTitle = computed(() => [
-  t('brand.stepIdentity'),
+  'Brand Name',
   t('brand.cover'),
   t('brand.logos'),
   t('brand.typography'),
@@ -82,6 +83,14 @@ function obNext(): void {
     obError.value = t('brand.onboardingFontRequired')
     return
   }
+  if (obStep.value === 4 && !obPalette.value.some((color) => color.trim())) {
+    obError.value = t('brand.onboardingPaletteRequired')
+    return
+  }
+  if (obStep.value === 5 && !obVoice.value.trim()) {
+    obError.value = t('brand.onboardingVoiceRequired')
+    return
+  }
   obError.value = ''
   if (obStep.value < 5) {
     obStep.value += 1
@@ -97,17 +106,26 @@ function obBack(): void {
 }
 
 function obPickCover(event: Event): void {
-  bgTargetDevice.value = 'desktop'
-  onPickBgFile(event)
+  void onPickBgFile(event)
 }
 
 function obApplyCoverUrl(): void {
-  bgTargetDevice.value = 'desktop'
   applyBgUrl()
 }
 
 async function obPickLogo(event: Event): Promise<void> {
   await pickLogo(0, event)
+}
+
+const onboardingFonts = [
+  { value: 'serif', label: 'Serif' },
+  { value: 'sans-serif', label: 'Sans-serif' },
+  { value: 'monospace', label: 'Mono' },
+] as const
+
+async function obPickFont(event: Event): Promise<void> {
+  const family = await importFonts(event)
+  if (family) obFont.value = family
 }
 
 function obSetColor(index: number, event: Event): void {
@@ -116,11 +134,37 @@ function obSetColor(index: number, event: Event): void {
   obPalette.value = next
 }
 
+function obSetHex(index: number, event: Event): void {
+  const input = event.target as HTMLInputElement
+  const raw = input.value.trim()
+  const value = raw.startsWith('#') ? raw : `#${raw}`
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value)) {
+    const normalized = value.length === 4
+      ? `#${value[1]}${value[1]}${value[2]}${value[2]}${value[3]}${value[3]}`.toUpperCase()
+      : value.toUpperCase()
+    const next = [...obPalette.value]
+    next[index] = normalized
+    obPalette.value = next
+  } else {
+    input.value = obPalette.value[index] || ''
+  }
+}
+
 async function obFinish(): Promise<void> {
   if (obBusy.value || !brand.value || !canWrite.value) return
   if (!obName.value.trim()) {
     obStep.value = 0
     obError.value = t('brand.onboardingNameRequired')
+    return
+  }
+  if (!obPalette.value.some((color) => color.trim())) {
+    obStep.value = 4
+    obError.value = t('brand.onboardingPaletteRequired')
+    return
+  }
+  if (!obVoice.value.trim()) {
+    obStep.value = 5
+    obError.value = t('brand.onboardingVoiceRequired')
     return
   }
   obBusy.value = true
@@ -133,9 +177,7 @@ async function obFinish(): Promise<void> {
     }
     if (obFont.value) patch.fonts = [obFont.value]
     await saveBrand.mutateAsync(patch)
-    const query = { ...route.query }
-    delete query.onboarding
-    await router.replace({ path: route.path, query })
+    await router.replace('/dashboard')
   } catch (e) {
     obError.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -205,16 +247,62 @@ function restartStep(): void {
 }
 
 // ---- Brand Card Background Customization (Desktop & Mobile Independent) ----
-const LEGACY_DEFAULT_BG = '/brand-default-bg.jpg'
+const BG_VERSION_KEY = 'huuk_brand_bg_version'
+const BG_VERSION = '3'
+
+function removeStoredBackgrounds(): void {
+  if (typeof window === 'undefined') return
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+      const key = localStorage.key(i) || ''
+      if (key.startsWith('huuk_brand_bg') && key !== BG_VERSION_KEY) {
+        localStorage.removeItem(key)
+      }
+    }
+  } catch {
+    // storage can be unavailable in private mode — no background is fine
+  }
+}
+
+// Backgrounds are local-only and older builds seeded unusable demo images
+// (including a cow placeholder). Drop all pre-v2 values once, then let users
+// upload a real cover again.
+function migrateStoredBackgrounds(): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (localStorage.getItem(BG_VERSION_KEY) === BG_VERSION) return
+    removeStoredBackgrounds()
+    localStorage.setItem(BG_VERSION_KEY, BG_VERSION)
+  } catch {
+    // ignore unavailable storage
+  }
+}
+
 function loadStoredBg(key: string): string {
   if (typeof window === 'undefined') return ''
-  const value = localStorage.getItem(key) || ''
-  // Older builds seeded the demo cat collage into this slot. Treat it as a
-  // missing choice so first-run onboarding asks for a real background.
-  return value === LEGACY_DEFAULT_BG ? '' : value
+  try {
+    return localStorage.getItem(key) || ''
+  } catch {
+    return ''
+  }
 }
-const customBgDesktop = ref<string>(loadStoredBg('huuk_brand_bg_desktop') || loadStoredBg('huuk_brand_bg'))
-const customBgMobile = ref<string>(loadStoredBg('huuk_brand_bg_mobile'))
+
+migrateStoredBackgrounds()
+const customBgDesktop = ref<string>(onboarding.value ? '' : loadStoredBg('huuk_brand_bg_desktop') || loadStoredBg('huuk_brand_bg'))
+const customBgMobile = ref<string>(onboarding.value ? '' : loadStoredBg('huuk_brand_bg_mobile'))
+
+// First-run setup must never inherit a cached cover: not from a demo, not from
+// a previous workspace. The user picks the cover in step 2 or leaves it blank.
+watch(
+  onboarding,
+  (isOnboarding) => {
+    if (!isOnboarding) return
+    customBgDesktop.value = ''
+    customBgMobile.value = ''
+    removeStoredBackgrounds()
+  },
+  { immediate: true },
+)
 
 const activeBrandBg = computed(() => customBgDesktop.value || customBgMobile.value || '')
 
@@ -224,6 +312,10 @@ const currentActiveBg = computed(() =>
 )
 
 const hasCustomBg = computed(() => Boolean(customBgDesktop.value || customBgMobile.value))
+const coverTargetValue = computed(() =>
+  bgTargetDevice.value === 'desktop' ? customBgDesktop.value : customBgMobile.value,
+)
+const coverAspect = computed(() => (bgTargetDevice.value === 'desktop' ? '16 / 9' : '9 / 16'))
 
 const customBgStyle = computed(() => {
   const d = customBgDesktop.value || customBgMobile.value
@@ -239,36 +331,84 @@ const bgMenuOpen = ref(false)
 const bgUrlDraft = ref('')
 const bgToolRef = ref<HTMLElement | null>(null)
 
-function onPickBgFile(event: Event): void {
+const COVER_SIZE = {
+  desktop: { width: 1600, height: 900 },
+  mobile: { width: 1080, height: 1920 },
+} as const
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    image.onload = () => resolve(image)
+    image.onerror = () => reject(new Error('could not read that image'))
+    image.src = src
+  })
+}
+
+/** Crop a picked cover to the exact card ratio before caching it. */
+async function cropCover(file: File, device: 'desktop' | 'mobile'): Promise<string> {
+  const source = await readFile(file)
+  const image = await loadImage(source)
+  const { width: targetW, height: targetH } = COVER_SIZE[device]
+  const targetRatio = targetW / targetH
+  const sourceRatio = image.naturalWidth / image.naturalHeight
+  let sx = 0
+  let sy = 0
+  let sw = image.naturalWidth
+  let sh = image.naturalHeight
+  if (sourceRatio > targetRatio) {
+    sw = Math.round(image.naturalHeight * targetRatio)
+    sx = Math.round((image.naturalWidth - sw) / 2)
+  } else {
+    sh = Math.round(image.naturalWidth / targetRatio)
+    sy = Math.round((image.naturalHeight - sh) / 2)
+  }
+  const canvas = document.createElement('canvas')
+  canvas.width = targetW
+  canvas.height = targetH
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return source
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, targetW, targetH)
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(image, sx, sy, sw, sh, 0, 0, targetW, targetH)
+  return canvas.toDataURL('image/jpeg', 0.88)
+}
+
+async function onPickBgFile(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    const result = String(reader.result || '')
-    if (bgTargetDevice.value === 'desktop') {
-      customBgDesktop.value = result
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('huuk_brand_bg_desktop', result)
-          localStorage.setItem('huuk_brand_bg', result)
-        } catch (err) {
-          console.warn('Could not cache background to localStorage', err)
-        }
+  const device = bgTargetDevice.value
+  let result: string
+  try {
+    result = await cropCover(file, device)
+  } catch (e) {
+    imageError.value = e instanceof Error ? e.message : String(e)
+    return
+  }
+  if (device === 'desktop') {
+    customBgDesktop.value = result
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('huuk_brand_bg_desktop', result)
+        localStorage.setItem('huuk_brand_bg', result)
+      } catch (err) {
+        console.warn('Could not cache background to localStorage', err)
       }
-    } else {
-      customBgMobile.value = result
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('huuk_brand_bg_mobile', result)
-        } catch (err) {
-          console.warn('Could not cache mobile background to localStorage', err)
-        }
+    }
+  } else {
+    customBgMobile.value = result
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('huuk_brand_bg_mobile', result)
+      } catch (err) {
+        console.warn('Could not cache mobile background to localStorage', err)
       }
     }
   }
-  reader.readAsDataURL(file)
 }
 
 function applyBgUrl(urlVal?: string): void {
@@ -731,10 +871,10 @@ async function removeMoodboard(index: number): Promise<void> {
   await saveMoodboard(moodboard.value.filter((_, i) => i !== index))
 }
 
-// Fonts installed on most devices; uploaded fonts are listed separately.
-const suggestedFonts = [
-  'Noto Sans Thai', 'Inter', 'Kanit', 'Sarabun', 'Prompt', 'IBM Plex Sans Thai', 'DejaVu Sans',
-]
+// Keep the brand page and first-run onboarding on the same short list.
+// Uploaded fonts are listed separately, so the built-in list stays at three
+// generic families plus the Import font action.
+const suggestedFonts = onboardingFonts
 
 const { data: fontAssets } = useBrandFonts()
 const uploadFont = useUploadFont()
@@ -793,11 +933,11 @@ function readFile(file: File): Promise<string> {
   })
 }
 
-async function importFonts(event: Event): Promise<void> {
+async function importFonts(event: Event): Promise<string | null> {
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files ?? [])
   input.value = ''
-  if (!files.length || !canWrite.value) return
+  if (!files.length || !canWrite.value) return null
   fontError.value = ''
   uploading.value = true
   try {
@@ -809,8 +949,10 @@ async function importFonts(event: Event): Promise<void> {
       last = family ?? list[list.length - 1]?.family ?? last
     }
     if (last) await selectFont(last)
+    return last
   } catch (e) {
     fontError.value = e instanceof Error ? e.message : String(e)
+    return null
   } finally {
     uploading.value = false
   }
@@ -866,9 +1008,29 @@ async function removeDont(index: number): Promise<void> {
 </script>
 
 <template>
-  <div class="brandpage" :class="{ 'has-custom-bg': hasCustomBg && step === 0 }" :style="customBgStyle">
+  <div class="brandpage" :class="{ 'has-custom-bg': hasCustomBg && step === 0, 'onboarding-mode': onboarding }" :style="customBgStyle">
 
-    <div v-if="isPending" class="muted">Loading brand kit…</div>
+    <div v-if="onboarding && (isPending || isError || !brand)" class="brand-onboarding-overlay">
+      <div class="brand-onboarding-card">
+        <header class="brand-onboarding-head">
+          <h2>Brand setup</h2>
+          <img src="/huuk-wordmark.svg" alt="Huuk" class="brand-onboarding-mark-img" />
+        </header>
+        <div class="brand-onboarding-body">
+          <p class="brand-onboarding-hint">
+            {{ isError ? 'Could not load the brand setup.' : 'Preparing your brand setup…' }}
+          </p>
+          <p v-if="isError" class="autherr">{{ loadError?.message }}</p>
+        </div>
+        <footer class="brand-onboarding-foot">
+          <span />
+          <button type="button" class="btn btn-primary w-auto" @click="() => refetch()">
+            {{ t('common.tryAgain') }}
+          </button>
+        </footer>
+      </div>
+    </div>
+    <div v-else-if="isPending" class="muted">Loading brand kit…</div>
     <div v-else-if="isError" class="card">
       <p class="muted">Could not load the brand kit: {{ loadError?.message }}</p>
       <button class="btn" @click="() => refetch()">Try again</button>
@@ -876,28 +1038,39 @@ async function removeDont(index: number): Promise<void> {
     <template v-else-if="brand">
       <!-- First-run guided setup: ask for the brand basics before the full kit. -->
       <div v-if="onboarding" class="brand-onboarding-overlay" role="dialog" aria-modal="true" aria-labelledby="brand-onboarding-title">
-        <div class="brand-onboarding-card">
+        <div class="brand-onboarding-stack">
+          <p class="brand-onboarding-progress">{{ t('brand.onboardingStep', { n: obStep + 1, total: 6 }) }}</p>
+          <div class="brand-onboarding-card">
           <header class="brand-onboarding-head">
-            <div>
-              <p class="brand-onboarding-progress">{{ t('brand.onboardingStep', { n: obStep + 1, total: 6 }) }}</p>
-              <h2 id="brand-onboarding-title">{{ obStepTitle }}</h2>
-            </div>
-            <span class="brand-onboarding-mark" aria-hidden="true">Huuk</span>
+            <h2 id="brand-onboarding-title">{{ obStepTitle }}</h2>
+            <img src="/huuk-wordmark.svg" alt="Huuk" class="brand-onboarding-mark-img" />
           </header>
 
           <div class="brand-onboarding-body">
             <template v-if="obStep === 0">
               <p class="brand-onboarding-hint">{{ t('brand.onboardingNameHint') }}</p>
-              <label class="lbl" for="onboarding-brand-name">{{ t('brand.nameLabel') }}</label>
               <input id="onboarding-brand-name" v-model="obName" class="field" maxlength="80" autofocus
                 :placeholder="t('brand.channelPlaceholder')" @keydown.enter.prevent="obNext" />
             </template>
 
             <template v-else-if="obStep === 1">
               <p class="brand-onboarding-hint">{{ t('brand.coverHint') }}</p>
-              <div class="brand-onboarding-cover" :style="customBgDesktop ? { backgroundImage: `url(${customBgDesktop})` } : {}">
-                <span v-if="!customBgDesktop">{{ t('brand.coverEmpty') }}</span>
+              <div class="bg-device-toggle brand-cover-toggle">
+                <button type="button" class="bg-device-btn" :class="{ active: bgTargetDevice === 'desktop' }"
+                  @click="bgTargetDevice = 'desktop'">Desktop · 16:9</button>
+                <button type="button" class="bg-device-btn" :class="{ active: bgTargetDevice === 'mobile' }"
+                  @click="bgTargetDevice = 'mobile'">Mobile · 9:16</button>
               </div>
+              <div class="brand-onboarding-cover" :class="{ 'is-mobile': bgTargetDevice === 'mobile' }"
+                :style="{
+                  backgroundImage: coverTargetValue ? `url(${coverTargetValue})` : undefined,
+                  aspectRatio: coverAspect,
+                }">
+                <span v-if="!coverTargetValue">{{ t('brand.coverEmpty') }}</span>
+              </div>
+              <p class="brand-onboarding-hint brand-cover-ratio-hint">
+                Uploaded images are cropped to the selected ratio: 16:9 desktop, 9:16 mobile.
+              </p>
               <div class="brand-onboarding-row">
                 <label class="btn w-auto brand-onboarding-upload">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -908,10 +1081,10 @@ async function removeDont(index: number): Promise<void> {
                   <span>{{ t('brand.chooseComputer') }}</span>
                   <input type="file" accept="image/*" hidden @change="obPickCover" />
                 </label>
-                <span v-if="customBgDesktop" class="brand-onboarding-muted">{{ t('brand.coverReady') }}</span>
+                <span v-if="coverTargetValue" class="brand-onboarding-muted">{{ t('brand.coverReady') }}</span>
               </div>
               <div class="brand-onboarding-row">
-                <input v-model="bgUrlDraft" class="field" :placeholder="t('brand.coverUrl')" @keydown.enter.prevent="obApplyCoverUrl" />
+                <input v-model="bgUrlDraft" class="field" :placeholder="bgTargetDevice === 'mobile' ? 'or paste a 9:16 image URL' : 'or paste a 16:9 image URL'" @keydown.enter.prevent="obApplyCoverUrl" />
                 <button type="button" class="btn w-auto brand-onboarding-linkbtn" :disabled="!bgUrlDraft.trim()" @click="obApplyCoverUrl">{{ t('common.add') }}</button>
               </div>
             </template>
@@ -936,13 +1109,25 @@ async function removeDont(index: number): Promise<void> {
             <template v-else-if="obStep === 3">
               <p class="brand-onboarding-hint">{{ t('brand.pickFontHint') }}</p>
               <div class="brand-onboarding-fonts">
-                <button v-for="font in suggestedFonts" :key="font" type="button"
-                  class="brand-onboarding-font" :class="{ active: obFont === font }"
-                  :style="{ fontFamily: `'${font}', var(--font)` }" @click="obFont = font">
+                <button v-for="font in onboardingFonts" :key="font.value" type="button"
+                  class="brand-onboarding-font" :class="{ active: obFont === font.value }"
+                  :style="{ fontFamily: font.value }" @click="obFont = font.value">
                   <span>Aa Bb 123</span>
-                  <strong>{{ font }}</strong>
+                  <strong>{{ font.label }}</strong>
                 </button>
               </div>
+              <label class="btn w-auto brand-onboarding-upload brand-onboarding-font-upload">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" x2="12" y1="3" y2="15" />
+                </svg>
+                <span>{{ uploading ? t('brand.imageUploading') : 'Upload font' }}</span>
+                <input type="file" accept=".woff,.woff2,.ttf,.otf" hidden @change="obPickFont" />
+              </label>
+              <p v-if="obFont && !onboardingFonts.some((font) => font.value === obFont)" class="brand-onboarding-muted">
+                Selected: {{ obFont }}
+              </p>
             </template>
 
             <template v-else-if="obStep === 4">
@@ -950,19 +1135,20 @@ async function removeDont(index: number): Promise<void> {
               <div class="brand-onboarding-colors">
                 <label v-for="(_, i) in obPalette" :key="i" class="brand-onboarding-color">
                   <input type="color" :value="obPalette[i] || '#ffffff'" @input="(e) => obSetColor(i, e)" />
-                  <span>{{ i + 1 }}</span>
+                  <input class="brand-onboarding-hex" type="text" :value="obPalette[i] || ''"
+                    placeholder="#RRGGBB" spellcheck="false" @change="(e) => obSetHex(i, e)" @keydown.enter.prevent="(e) => obSetHex(i, e)" />
                 </label>
               </div>
             </template>
 
             <template v-else>
               <p class="brand-onboarding-hint">{{ t('brand.voiceHint') }}</p>
-              <label class="lbl" for="onboarding-brand-voice">{{ t('brand.stepVoice') }}</label>
               <textarea id="onboarding-brand-voice" v-model="obVoice" class="field" rows="5"
                 :placeholder="t('brand.voicePlaceholder')"></textarea>
             </template>
 
             <p v-if="obError" class="autherr" role="alert">{{ obError }}</p>
+            <p v-if="fontError" class="autherr" role="alert">{{ fontError }}</p>
             <p v-if="imageError" class="autherr" role="alert">{{ imageError }}</p>
           </div>
 
@@ -974,6 +1160,7 @@ async function removeDont(index: number): Promise<void> {
               {{ obBusy ? t('common.loading') : (obStep === 5 ? t('brand.onboardingFinish') : t('brand.onboardingContinue')) }}
             </button>
           </footer>
+          </div>
         </div>
       </div>
 

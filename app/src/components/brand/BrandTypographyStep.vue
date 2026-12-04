@@ -6,7 +6,7 @@ defineProps<{
   brand: Brand
   canWrite: boolean
   importedFonts: FontAsset[]
-  suggestedFonts: readonly string[]
+  suggestedFonts: readonly { value: string; label: string }[]
   uploading: boolean
   fontError: string
 }>()
@@ -21,7 +21,7 @@ const emit = defineEmits<{
 <template>
   <section class="brand-body">
     <div class="panel">
-      <div class="font-preview" :style="{ fontFamily: `'${brand.fonts[0] || 'Inter'}', var(--font)` }">
+      <div class="font-preview" :style="{ fontFamily: `'${brand.fonts[0] || 'sans-serif'}', var(--font)` }">
         <span class="font-preview-sample">Aa Bb 123 · สวัสดี</span>
         <span class="muted">{{ t('brand.fontPreview') }}</span>
       </div>
@@ -54,18 +54,18 @@ const emit = defineEmits<{
           </button>
         </div>
         <button
-          v-for="s in suggestedFonts"
-          :key="s"
+          v-for="font in suggestedFonts"
+          :key="font.value"
           type="button"
           class="font-choice font-pick"
-          :class="{ active: brand.fonts[0] === s }"
-          :style="{ fontFamily: `'${s}', var(--font)` }"
+          :class="{ active: brand.fonts[0] === font.value }"
+          :style="{ fontFamily: `'${font.value}', var(--font)` }"
           :disabled="!canWrite"
-          @click="emit('select-font', s)"
+          @click="emit('select-font', font.value)"
         >
           <span class="font-sample">Aa Bb 123</span>
-          <span class="font-name">{{ s }}</span>
-          <span v-if="brand.fonts[0] === s" class="font-check" aria-hidden="true">✓</span>
+          <span class="font-name">{{ font.label }}</span>
+          <span v-if="brand.fonts[0] === font.value" class="font-check" aria-hidden="true">✓</span>
         </button>
         <label
           class="font-choice font-import"

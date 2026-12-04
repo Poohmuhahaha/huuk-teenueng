@@ -2494,10 +2494,65 @@ textarea.field, textarea {
   line-height: 1;
 }
 .brandpage .font-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; }
-.brandpage .font-choice { border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
-.brandpage .font-choice.active { background: var(--ink); color: #fff; }
-.brandpage .font-choice.active .font-sample,
-.brandpage .font-choice.active .font-name { color: #fff; }
+.brandpage .font-choice {
+  min-height: 96px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 10px;
+  padding: 0;
+  background: var(--surface);
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+.brandpage .font-choice:not(.active):hover {
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--line));
+  background: var(--wash);
+}
+.brandpage .font-choice > .font-pick,
+.brandpage .font-choice.font-pick {
+  padding: 16px 18px;
+}
+.brandpage .font-choice .font-sample { font-size: 22px; line-height: 1.25; }
+.brandpage .font-choice .font-name {
+  margin-top: 2px;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+}
+.brandpage .font-choice.active {
+  border-color: var(--ink);
+  background: var(--wash);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--ink);
+}
+.brandpage .font-choice.active .font-sample { color: var(--ink); }
+.brandpage .font-choice.active .font-name { color: var(--muted); }
+.brandpage .font-choice .font-check {
+  top: 12px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--surface);
+  font-size: 10px;
+  line-height: 1;
+}
+.brandpage .font-choice.font-import {
+  padding: 16px;
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+.brandpage .font-choice.font-import:hover:not(.disabled) {
+  border-color: var(--ink);
+  background: var(--wash);
+  color: var(--ink);
+}
+.brandpage .font-choice .font-remove {
+  border-left: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+}
 .brandpage .style-segmented button { border-radius: 6px; }
 .brandpage .style-segmented button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
 .brandpage .mood-add {
@@ -3953,7 +4008,7 @@ header.topbar .in-topbar .tabselect-item.active {
   min-height: 100dvh;
   box-sizing: border-box;
   overflow: hidden;
-  background: #060d17 url('/login-art.jpg') center top / cover no-repeat !important;
+  background: linear-gradient(160deg, #07110c 0%, #0f2b20 55%, #1e4a35 100%) !important;
 }
 
 /* Mobile WHOOP overlay */
@@ -4335,7 +4390,7 @@ header.topbar .in-topbar .tabselect-item.active {
     margin: 0;
     position: relative;
     overflow: hidden;
-    background: #0f172a url('/login-art.jpg') center / cover no-repeat;
+    background: linear-gradient(145deg, #07110c 0%, #123a2a 45%, #1e4a35 100%);
     box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
     box-sizing: border-box;
   }
@@ -5977,7 +6032,8 @@ header.topbar .in-topbar .tabselect-item.active {
 .brandpage .brand-body:has(.font-grid) .font-grid {
   flex: 1 1 auto;
   min-height: 0;
-  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-rows: auto;
+  align-content: center;
 }
 
 .brandpage .brand-body:has(.style-panel) > .panel {
@@ -6287,6 +6343,55 @@ header.topbar .in-topbar .tabselect-item.active {
   position: relative;
 }
 
+/* The wizard is a card with its step label above it, not inside the card. */
+.brand-onboarding-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(640px, 100%);
+  max-height: 100%;
+}
+
+.brand-onboarding-stack > .brand-onboarding-card {
+  width: 100%;
+  max-height: calc(100% - 28px);
+}
+
+/* First-run setup is its own full-screen surface. Never show the Branding
+   hub (or the app shell) behind the wizard while onboarding is incomplete. */
+.brandpage.onboarding-mode {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: var(--paper, #f7f7f5);
+  border-radius: 0;
+}
+
+.brandpage.onboarding-mode > :not(.brand-onboarding-overlay) {
+  display: none !important;
+}
+
+.brandpage.onboarding-mode > .brand-onboarding-overlay,
+.brandpage.has-custom-bg.onboarding-mode > .brand-onboarding-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 101;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(16px, 4vh, 42px) 18px;
+  background: var(--paper, #f7f7f5);
+  border-radius: 0;
+}
+
+.brandpage.onboarding-mode .brand-onboarding-card {
+  width: min(640px, 100%);
+  max-height: 100%;
+}
+
 .brand-onboarding-overlay {
   position: absolute;
   inset: 0;
@@ -6316,15 +6421,17 @@ header.topbar .in-topbar .tabselect-item.active {
 
 .brand-onboarding-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 18px 20px 14px;
+  gap: 12px;
+  padding: 20px;
   border-bottom: 1px solid rgba(10, 10, 10, 0.08);
 }
 
 .brand-onboarding-progress {
-  margin: 0 0 3px;
+  margin: 0;
+  align-self: center;
+  text-align: center;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 10px;
@@ -6334,6 +6441,7 @@ header.topbar .in-topbar .tabselect-item.active {
 }
 
 .brand-onboarding-head h2 {
+  grid-column: 1;
   margin: 0;
   color: var(--ink);
   font-family: var(--font);
@@ -6356,6 +6464,13 @@ header.topbar .in-topbar .tabselect-item.active {
   font-size: 13px;
   font-weight: 700;
   opacity: 0.7;
+}
+
+.brand-onboarding-mark-img {
+  display: block;
+  width: auto;
+  height: 18px;
+  opacity: 0.85;
 }
 
 .brand-onboarding-body {
@@ -6391,11 +6506,22 @@ header.topbar .in-topbar .tabselect-item.active {
   font-size: 11.5px;
 }
 
+.brand-cover-toggle {
+  width: min(100%, 420px);
+  margin: 0 auto 2px;
+}
+
+.brand-cover-ratio-hint {
+  margin: -2px 0 2px;
+  text-align: center;
+}
+
 .brand-onboarding-cover {
   display: grid;
   place-items: center;
-  height: 150px;
-  margin-bottom: 4px;
+  width: min(100%, 420px);
+  height: auto;
+  margin: 2px auto 4px;
   border: 1px dashed rgba(10, 10, 10, 0.16);
   border-radius: 12px;
   background-color: var(--wash);
@@ -6404,6 +6530,10 @@ header.topbar .in-topbar .tabselect-item.active {
   color: var(--muted);
   font-size: 11.5px;
   text-align: center;
+}
+
+.brand-onboarding-cover.is-mobile {
+  width: 150px;
 }
 
 .brand-onboarding-logo {
@@ -6499,7 +6629,7 @@ header.topbar .in-topbar .tabselect-item.active {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 20px;
+  padding: 20px;
   border-top: 1px solid rgba(10, 10, 10, 0.08);
   background: #fafafa;
 }
@@ -6512,7 +6642,8 @@ header.topbar .in-topbar .tabselect-item.active {
 
 @media (max-width: 640px) {
   .brand-onboarding-overlay { padding: 10px; }
-  .brand-onboarding-head, .brand-onboarding-body, .brand-onboarding-foot { padding-left: 14px; padding-right: 14px; }
+  .brand-onboarding-head, .brand-onboarding-body { padding-left: 14px; padding-right: 14px; }
+  .brand-onboarding-foot { padding: 20px; }
   .brand-onboarding-fonts { grid-template-columns: minmax(0, 1fr); }
 }
 
@@ -6546,4 +6677,186 @@ header.topbar .in-topbar .tabselect-item.active {
 
 .brand-onboarding-upload input {
   display: none;
+}
+
+/* First-run fields sit on a white card: give them a visible border and a
+   readable placeholder/name instead of blending into the surface. */
+.brand-onboarding-body .field,
+.brand-onboarding-body input.field,
+.brand-onboarding-body textarea.field,
+#onboarding-brand-name,
+#onboarding-brand-voice {
+  background: #ffffff !important;
+  color: #18181b !important;
+  border: 1px solid #d4d4d8 !important;
+  box-shadow: none !important;
+}
+
+.brand-onboarding-body .field::placeholder,
+.brand-onboarding-body input.field::placeholder,
+.brand-onboarding-body textarea.field::placeholder,
+#onboarding-brand-name::placeholder,
+#onboarding-brand-voice::placeholder {
+  color: #52525b !important;
+  opacity: 1 !important;
+}
+
+.brand-onboarding-body .field:focus,
+.brand-onboarding-body input.field:focus,
+.brand-onboarding-body textarea.field:focus,
+#onboarding-brand-name:focus,
+#onboarding-brand-voice:focus {
+  border-color: #18181b !important;
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08) !important;
+  outline: none !important;
+}
+
+/* Inline validation messages in the setup wizard must read as errors. */
+.brand-onboarding-body .autherr,
+.brand-onboarding-card .autherr {
+  color: #dc2626 !important;
+}
+
+/* URL row: the field and its Add action must share one control height. */
+.brand-onboarding-row > .field,
+.brand-onboarding-row > input.field,
+.brand-onboarding-row > .brand-onboarding-linkbtn,
+.brand-onboarding-row > .brand-onboarding-upload {
+  height: 48px !important;
+  min-height: 48px !important;
+  box-sizing: border-box;
+  margin-bottom: 0 !important;
+}
+
+.brand-onboarding-row > .field,
+.brand-onboarding-row > input.field {
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+}
+
+.brand-onboarding-row > .brand-onboarding-linkbtn,
+.brand-onboarding-row > .brand-onboarding-upload {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+}
+
+/* Upload is the primary action of its row: fill the available width. */
+.brand-onboarding-row > .brand-onboarding-upload {
+  flex: 1 1 100%;
+  width: 100%;
+  max-width: none;
+}
+
+/* Header title is left-aligned even though chapter headings are centred. */
+.brand-onboarding-head h2 {
+  text-align: left !important;
+}
+
+/* Logo preview should occupy the full setup card width. */
+.brand-onboarding-logo {
+  width: 100%;
+  height: 180px;
+}
+
+@media (max-width: 640px) {
+  .brand-onboarding-logo {
+    height: 150px;
+  }
+}
+
+/* First-run typography: generic choices stay compact; upload is a full-width
+   control like the other wizard actions. */
+.brand-onboarding-font-upload {
+  width: 100% !important;
+  min-height: 48px;
+  margin-top: 8px;
+}
+
+/* Palette step: 4 across on desktop, 2×2 on mobile. */
+.brand-onboarding-colors {
+  display: grid !important;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.brand-onboarding-color {
+  width: 100%;
+}
+
+.brand-onboarding-color input {
+  width: 100%;
+}
+
+@media (max-width: 640px) {
+  .brand-onboarding-colors {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Palette swatches are square; the numeric labels are not part of the UI. */
+.brand-onboarding-color input {
+  aspect-ratio: 1 / 1;
+  height: auto;
+}
+
+.brand-onboarding-color span {
+  display: none !important;
+}
+
+/* Palette swatch: rounded colour chip with no UA border lines. */
+.brand-onboarding-color input[type="color"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  padding: 0;
+  border: 0 !important;
+  border-radius: 14px !important;
+  background: transparent !important;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.brand-onboarding-color input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.brand-onboarding-color input[type="color"]::-webkit-color-swatch {
+  border: 0;
+  border-radius: 14px;
+}
+
+.brand-onboarding-color input[type="color"]::-moz-color-swatch {
+  border: 0;
+  border-radius: 14px;
+}
+
+/* White/light swatches still need a visible boundary on a white card. */
+.brand-onboarding-color input[type="color"] {
+  box-shadow: 0 0 0 1px rgba(24, 24, 27, 0.14), 0 1px 2px rgba(24, 24, 27, 0.06);
+}
+
+/* Allow direct hex entry beside the palette swatch. */
+.brand-onboarding-color .brand-onboarding-hex {
+  width: 100% !important;
+  height: 32px;
+  margin: 0 !important;
+  padding: 0 10px !important;
+  border: 1px solid #d4d4d8 !important;
+  border-radius: 8px !important;
+  background: #ffffff !important;
+  color: #18181b !important;
+  font-family: var(--mono);
+  font-size: 11px !important;
+  text-align: center;
+  text-transform: uppercase;
+  box-shadow: none !important;
+}
+
+.brand-onboarding-color .brand-onboarding-hex::placeholder {
+  color: #71717a !important;
+  opacity: 1 !important;
 }
