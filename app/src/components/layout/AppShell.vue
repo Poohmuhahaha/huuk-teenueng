@@ -276,9 +276,7 @@ watch(
       v-model="workspaceOpen"
       :title="t('settings.title')"
       side="right"
-      width="min(1040px, 100vw)"
-      fit
-      max-height="min(780px, calc(100dvh - 48px))"
+      width="min(640px, 100vw)"
     >
       <div class="workspace-panel settings-stack">
         <WorkspaceSwitcher />
